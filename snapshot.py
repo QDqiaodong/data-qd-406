@@ -69,9 +69,16 @@ MAX_AXIS_BYTES = 32768
 MAX_FRAME_BYTES = 33024
 MAX_REVISION = 65535
 HEX64_RE = re.compile(r'^[0-9a-f]{64}\Z')
+# A publication ticket identifies one resumable FIFO publication; it lets an
+# operator inspect the verifier that is currently working on it and lets
+# debug devices wait for that one publication to finish.
+TICKET_RE = re.compile(r'^[A-Za-z0-9_-]{1,48}\Z')
 # Control-channel entries are streamed in small SEQPACKET chunks so every
 # message fits comfortably in a Unix socket buffer.
 ENTRY_CHUNK = 32
+# An accepted ticketed publication is verified at most twice: the original
+# verifier plus one automatic replacement after an unexpected exit.
+MAX_BUNDLE_ATTEMPTS = 2
 
 
 def _close_inherited_fds(keep=()):
@@ -101,6 +108,15 @@ def _is_int(value):
 
 class BundleError(Exception):
     """A bundle publication error carrying the protocol error code."""
+
+
+class VerifierLost(Exception):
+    """A bundle verifier exited before reaching a complete conclusion."""
+
+
+# Returned by _collect_verifier when the publication was abandoned (broker
+# shutdown or slot loss) while the verifier was still waiting on the source.
+_ABANDONED = object()
 
 
 def _read_exact(fd, count):
@@ -313,6 +329,401 @@ def _bundle_child_main(path, control_fd, outer_sha):
         except OSError:
             pass
         control.close()
+
+
+def _drop_stage(published):
+    for key in ('fd', 'keeper'):
+        fd = published.get(key)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _open_fifo_read(path):
+    """Open a FIFO read end, waiting for the producer's write end.
+
+    The blocking open both waits for a writer and advertises this reader, so
+    the producer's non-blocking write end can connect; reads afterwards block
+    for bytes as usual.  Opening non-blocking would instead make the first
+    read see a spurious EOF before the writer connects.
+    """
+    return os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+
+
+def _stage_fill(stage, source, need):
+    """Grow the staging memfd to ``need`` bytes from the source.
+
+    ``splice`` moves bytes directly from the FIFO into the staging memfd in
+    kernel memory, so even a maximum bundle never enters a verifier's
+    user-space address space.  The verifier only ever calls this with a
+    ``need`` beyond what an earlier attempt committed; bytes already staged
+    are re-authenticated from the stage itself, never re-read from the FIFO.
+    """
+    have = os.fstat(stage).st_size
+    if have > need:
+        raise BundleError('bad_bundle')
+    if have < need:
+        os.lseek(stage, 0, os.SEEK_END)
+    while have < need:
+        moved = os.splice(source, stage, min(need - have, 65536))
+        if moved == 0:
+            raise BundleError('bad_bundle')
+        have += moved
+    return have
+
+
+def _stage_at(stage, count, offset):
+    chunks = []
+    while count:
+        chunk = os.pread(stage, min(count, 65536), offset)
+        if not chunk:
+            raise BundleError('bad_bundle')
+        chunks.append(chunk)
+        offset += len(chunk)
+        count -= len(chunk)
+    return b''.join(chunks)
+
+
+def _bundle_verify_child_main(path, stage_path, outer_sha, control_fd):
+    """Read and authenticate one ticketed bundle in an isolated child.
+
+    Every byte the child consumes from the source is staged, in order, in the
+    inherited memfd before it is interpreted.  A replacement child finds the
+    staged prefix through the stage's length: it re-authenticates that prefix
+    from the stage alone and only splices source bytes beyond it.  Bytes past
+    the stage are never read until the frame they complete has been fully
+    staged, so an earlier attempt's death cannot lose source data.
+    """
+    control = socket.socket(fileno=control_fd)
+    source = -1
+    stage = -1
+
+    def send(obj, fds=()):
+        if fds:
+            socket.send_fds(control, [json.dumps(obj).encode()], list(fds))
+        else:
+            control.sendall(json.dumps(obj).encode())
+
+    try:
+        stage = os.open(stage_path, os.O_RDWR | os.O_CLOEXEC)
+        source = _open_fifo_read(path)
+        # The stage may already hold a prefix committed by an earlier
+        # verifier; anything it holds is re-authenticated from the stage and
+        # the source is consumed only for bytes beyond it.
+        staged = os.fstat(stage).st_size
+        if staged < BUNDLE_HEADER_LEN:
+            _stage_fill(stage, source, BUNDLE_HEADER_LEN)
+            staged = BUNDLE_HEADER_LEN
+        header = _stage_at(stage, BUNDLE_HEADER_LEN, 0)
+        if header[:4] != BUNDLE_MAGIC:
+            raise BundleError('bad_bundle')
+        directory_len = struct.unpack('<I', header[4:])[0]
+        if not (1 <= directory_len <= MAX_DIRECTORY_LEN):
+            raise BundleError('bad_bundle')
+        head_end = BUNDLE_HEADER_LEN + directory_len
+        if staged < head_end:
+            _stage_fill(stage, source, head_end)
+            staged = head_end
+        entries = _parse_directory(
+            _stage_at(stage, directory_len, BUNDLE_HEADER_LEN), outer_sha)
+
+        # A replacement verifier may find the stage part-way through a
+        # revision's frame block, or holding a probed trailing byte.  Fill
+        # each block to its end; the staged prefix is never re-read.
+        cursor = head_end
+        for _rev, _axis_len, lengths, _digests in entries:
+            cursor += lengths[0] + lengths[1] + lengths[2]
+            if cursor > staged:
+                # Stage each revision's whole frame block before verifying
+                # it; a death mid-way leaves an ordered byte prefix.
+                _stage_fill(stage, source, cursor)
+                staged = cursor
+        total_end = cursor
+        if staged > total_end:
+            # A previous attempt already staged a byte past the last frame:
+            # its trailing-byte conclusion is final and needs no source.
+            raise BundleError('bad_bundle')
+
+        store = os.memfd_create(
+            'calibration-bundle', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+        )
+        try:
+            offset = 0
+            usable = 0
+            all_entries = []
+            frame_off = head_end
+            for rev, axis_len, lengths, digests in entries:
+                frame_l = _stage_at(stage, lengths[0], frame_off)
+                frame_off += lengths[0]
+                frame_r = _stage_at(stage, lengths[1], frame_off)
+                frame_off += lengths[1]
+                frame_p = _stage_at(stage, lengths[2], frame_off)
+                frame_off += lengths[2]
+                left = _verify_frame(frame_l, axis_len, digests[0])
+                right = _verify_frame(frame_r, axis_len, digests[1])
+                parity = _verify_frame(frame_p, axis_len, digests[2])
+
+                left_mode = 'direct' if left is not None else None
+                right_mode = 'direct' if right is not None else None
+                pair = None
+                if left is not None and right is not None:
+                    pair = (left, right)
+                elif left is not None and parity is not None:
+                    repaired = _xor_bytes(left, parity)
+                    if hashlib.sha256(repaired).hexdigest() == digests[1]:
+                        right = repaired
+                        right_mode = 'repaired'
+                        pair = (left, repaired)
+                elif right is not None and parity is not None:
+                    repaired = _xor_bytes(right, parity)
+                    if hashlib.sha256(repaired).hexdigest() == digests[0]:
+                        left = repaired
+                        left_mode = 'repaired'
+                        pair = (repaired, right)
+
+                digest_pair = None
+                if pair is not None:
+                    hasher = hashlib.sha256()
+                    for axis in pair:
+                        view = memoryview(axis)
+                        while view:
+                            written = os.write(store, view[:65536])
+                            view = view[written:]
+                        hasher.update(axis)
+                    digest_pair = hasher.hexdigest()
+                    usable += 1
+                all_entries.append({
+                    'rev': rev,
+                    'n': axis_len,
+                    'offset': offset,
+                    'usable': pair is not None,
+                    'sha256': digest_pair,
+                    'left_mode': left_mode,
+                    'right_mode': right_mode,
+                })
+                if pair is not None:
+                    offset += 2 * axis_len
+
+            # Outer boundary: the source may only deliver EOF here.  A
+            # complete bundle becomes effective only after every write end
+            # has closed and a real EOF has been read.  The probe byte (if
+            # any) is staged too, so a replacement verifier sees it in the
+            # stage instead of mistaking the source for a clean EOF.
+            tail_end = total_end
+            _stage_fill(stage, source, tail_end)
+            reached_eof = os.splice(source, stage, 1) == 0
+            if not reached_eof:
+                raise BundleError('bad_bundle')
+            if not usable:
+                raise BundleError('no_usable_revision')
+
+            fcntl.fcntl(store, fcntl.F_ADD_SEALS, SEALS)
+            sealed = os.open(
+                f'/proc/self/fd/{store}', os.O_RDONLY | os.O_CLOEXEC
+            )
+            os.close(store)
+            store = -1
+            for start in range(0, len(all_entries), ENTRY_CHUNK):
+                send({'entries': all_entries[start:start + ENTRY_CHUNK]})
+            send({'done': True, 'size': offset, 'ready': usable}, [sealed])
+            os.close(sealed)
+        finally:
+            if store >= 0:
+                os.close(store)
+    except BundleError as error:
+        try:
+            send({'error': str(error)})
+        except OSError:
+            pass
+    except Exception:
+        try:
+            send({'error': 'bad_bundle'})
+        except OSError:
+            pass
+    finally:
+        for fd in (source, stage):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            control.close()
+        except OSError:
+            pass
+
+
+class BundleVerifier:
+    """One attempt at verifying a ticketed bundle, in an isolated child.
+
+    The child stages the raw source into an inherited memfd and reports a
+    byte cursor after every complete revision.  The broker keeps that memfd
+    across attempts, so a replacement child re-verifies only from the stage
+    and consumes the source only past the last committed checkpoint.  The
+    staging memfd is shared, not private, precisely so a dead verifier leaves
+    the staged bytes behind for its replacement.
+    """
+
+    def __init__(self, path, outer_sha, stage_fd, keeper_fd):
+        self.path = path
+        self.outer_sha = outer_sha
+        self.stage_fd = stage_fd
+        self.keeper_fd = keeper_fd
+        self.pid = None
+        self._pidfd = None
+        self._control = None
+        self._last_fds = []
+
+    def start(self):
+        parent_ctrl, child_ctrl = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET
+        )
+        parent_ctrl.set_inheritable(False)
+        child_ctrl.set_inheritable(False)
+        child_ctrl_fd = child_ctrl.detach()
+        stage_fd = os.dup(self.stage_fd)
+        keeper_fd = os.dup(self.keeper_fd)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                parent_ctrl.close()
+                # Keep the broker's staging memfd: the child reopens it
+                # through /proc while the in-flight attempt may still add
+                # bytes for its replacement.  Descriptors are passed as
+                # already-detached integers so /proc enumeration cannot
+                # close the child's own working descriptors as a side
+                # effect of the socket objects' bookkeeping.
+                _close_inherited_fds(
+                    keep=(child_ctrl_fd, stage_fd, keeper_fd))
+                _bundle_verify_child_main(
+                    self.path, f'/proc/self/fd/{stage_fd}',
+                    self.outer_sha, child_ctrl_fd
+                )
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+        # Drop the child's end in the parent; otherwise the parent's own copy
+        # keeps the control socket alive after the verifier dies and masks
+        # both EOF and the pidfd's meaning.
+        os.close(child_ctrl_fd)
+        os.close(stage_fd)
+        os.close(keeper_fd)
+        self.pid = pid
+        self._control = parent_ctrl
+        try:
+            self._pidfd = os.pidfd_open(pid)
+        except (AttributeError, OSError):
+            self._pidfd = None
+        return self
+
+    def wait(self, timeout=None):
+        """Return the next child message, None on timeout, raise if it died.
+
+        A child death is detected both from the control socket reaching EOF
+        and from its pidfd becoming readable.  A final message the child sent
+        just before dying is drained before the death is reported, so a
+        complete conclusion is never discarded in favour of a retry.
+        """
+        if timeout is not None:
+            deadline = _time.monotonic() + timeout
+        while True:
+            if timeout is not None:
+                wait = max(0.0, deadline - _time.monotonic())
+            else:
+                wait = None
+            ready = [self._control.fileno()]
+            if self._pidfd is not None:
+                ready.append(self._pidfd)
+            readable, _, _ = select.select(ready, [], [], wait)
+            if self._control.fileno() in readable:
+                data = self._recv_nowait()
+                if data is None:
+                    continue
+                if data == b'':
+                    raise VerifierLost()
+                return data
+            if self._pidfd is not None and self._pidfd in readable:
+                # Prefer a queued final message over the death itself.
+                try:
+                    return self._recv_nowait(strict=True)
+                except OSError:
+                    raise VerifierLost()
+            if timeout is not None and _time.monotonic() >= deadline:
+                return None
+
+    def _recv_nowait(self, strict=False):
+        # Any FDs accompanying an earlier message have already been
+        # collected by the caller via take_fds().
+        try:
+            data, received, _, _ = socket.recv_fds(
+                self._control, 65536, 8, socket.MSG_DONTWAIT
+            )
+        except (BlockingIOError, InterruptedError):
+            if strict:
+                raise OSError('control not readable')
+            return None
+        except OSError:
+            if strict:
+                raise
+            return b''
+        self._last_fds = list(received)
+        if not data:
+            for extra in self._last_fds:
+                os.close(extra)
+            self._last_fds = []
+            if strict:
+                raise OSError('control closed')
+            return b''
+        return data
+
+    def take_fds(self):
+        fds, self._last_fds = self._last_fds, []
+        return fds
+
+    def kill(self):
+        if self._pidfd is not None:
+            try:
+                signal.pidfd_send_signal(self._pidfd, signal.SIGKILL)
+            except (AttributeError, OSError, ProcessLookupError):
+                pass
+        if self.pid is not None:
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def reap(self):
+        if self.pid is None:
+            return
+        for extra in self._last_fds:
+            try:
+                os.close(extra)
+            except OSError:
+                pass
+        self._last_fds = []
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+        if self._pidfd is not None:
+            try:
+                os.close(self._pidfd)
+            except OSError:
+                pass
+            self._pidfd = None
+        if self._control is not None:
+            try:
+                self._control.close()
+            except OSError:
+                pass
+            self._control = None
+
+    def close(self):
+        if self.pid is None:
+            return
+        self.kill()
+        self.reap()
 
 
 class Worker:
@@ -599,32 +1010,54 @@ class Broker:
         self.bundle_generation = 0
         self.bundle = None  # (fd, size, {rev: record})
         self._bundle_busy = False
-        self._bundle_pid = None
+        # The one accepted ticketed publication, if any.  ``pid`` is the
+        # verifier currently responsible for it (None between attempts) and
+        # ``attempt`` the verify ordinal in force.
+        self._bundle_pending = None
+        self._verifier = None
+        self._closing = False
+        # Debug devices registered with ``acquire_pair`` + ``pending``.
+        self._pair_waiters = {}  # connection -> [entry]
 
     def close(self):
         with self._cond:
+            self._closing = True
             workers = list(self._workers.values())
             active = self.active
             bundle = self.bundle
-            bundle_pid = self._bundle_pid
+            verifier = self._verifier
+            pending = self._bundle_pending
             self.active = None
             self.bundle = None
+            self._bundle_pending = None
+            self._verifier = None
             self._workers.clear()
+            pair_waiters = [entry for entries in self._pair_waiters.values()
+                            for entry in entries]
+            self._pair_waiters.clear()
+            self._cond.notify_all()
+        for entry in pair_waiters:
+            entry['done'] = True
+            entry['generation'] = None
+            entry['error'] = 'bundle_failed'
+            fd = entry.get('fd')
+            entry['fd'] = None
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            entry['event'].set()
+        if verifier is not None:
+            verifier.close()
         for worker in workers:
             worker.close()
         if active:
             os.close(active[0])
-        if bundle:
+        if bundle and bundle[0] is not None:
             os.close(bundle[0])
-        if bundle_pid:
-            try:
-                os.kill(bundle_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                os.waitpid(bundle_pid, 0)
-            except ChildProcessError:
-                pass
+        if pending is not None:
+            _drop_stage(pending)
 
     # -- publishing --------------------------------------------------------
 
@@ -705,17 +1138,25 @@ class Broker:
 
     # -- calibration bundles ----------------------------------------------
 
-    def publish_bundle(self, path, expected, outer_sha):
+    def publish_bundle(self, path, expected, outer_sha, ticket=None):
         if not isinstance(path, str) or not os.path.isabs(path):
             raise BundleError('bad_request')
         try:
             mode = os.stat(path).st_mode
         except OSError:
             raise BundleError('bad_request')
-        if not (stat_module.S_ISREG(mode) or stat_module.S_ISFIFO(mode)):
+        regular = stat_module.S_ISREG(mode)
+        if not (regular or stat_module.S_ISFIFO(mode)):
             raise BundleError('bad_request')
         if not _is_int(expected) or not isinstance(outer_sha, str) \
                 or not HEX64_RE.match(outer_sha):
+            raise BundleError('bad_request')
+        if ticket is not None and (not isinstance(ticket, str)
+                                   or not TICKET_RE.match(ticket)):
+            raise BundleError('bad_request')
+        # The ticket (and its automatic replacement) is a FIFO feature only;
+        # a regular-file bundle has no one-shot writer to protect.
+        if ticket is not None and not stat_module.S_ISFIFO(mode):
             raise BundleError('bad_request')
 
         with self._cond:
@@ -726,7 +1167,56 @@ class Broker:
             if self._bundle_busy:
                 return {'error': 'bundle_busy'}
             self._bundle_busy = True
+            published = None
+            if ticket is not None:
+                # The binding is established now, before the first byte is
+                # read, so a status query can always name the responsible
+                # verifier.
+                try:
+                    # Hold one read end for the whole publication.  Without
+                    # it, a verifier's death would briefly leave the FIFO
+                    # reader-less and the kernel would discard any bytes the
+                    # producer had already written past the stage; the
+                    # replacement could then never see them.
+                    keeper = os.open(
+                        path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                except OSError:
+                    self._bundle_busy = False
+                    raise BundleError('bad_request')
+                try:
+                    published = {
+                        'ticket': ticket,
+                        'expected': expected,
+                        'outer_sha': outer_sha,
+                        'path': path,
+                        'fd': os.memfd_create(
+                            'calibration-stage',
+                            os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING),
+                        'keeper': keeper,
+                        'attempt': 1,
+                    }
+                except OSError:
+                    os.close(keeper)
+                    self._bundle_busy = False
+                    raise BundleError('bad_request')
+                self._bundle_pending = published
 
+        if ticket is not None:
+            try:
+                return self._run_ticketed(published)
+            finally:
+                with self._cond:
+                    if self._bundle_pending is published:
+                        self._bundle_pending = None
+                    self._bundle_busy = False
+                    self._cond.notify_all()
+                # The committed package is independent of the staging memfd
+                # and of the keeper read end; release both in every outcome.
+                _drop_stage(published)
+
+        return self._run_unticketed(path, expected, outer_sha)
+
+    def _run_unticketed(self, path, expected, outer_sha):
         parent_ctrl, child_ctrl = socket.socketpair(
             socket.AF_UNIX, socket.SOCK_SEQPACKET
         )
@@ -735,10 +1225,10 @@ class Broker:
         try:
             pid = os.fork()
         except BaseException:
-            with self._cond:
-                self._bundle_busy = False
             parent_ctrl.close()
             child_ctrl.close()
+            with self._cond:
+                self._bundle_busy = False
             raise
         if pid == 0:
             try:
@@ -756,8 +1246,6 @@ class Broker:
         done = None
         error = None
         try:
-            with self._cond:
-                self._bundle_pid = pid
             while error is None:
                 try:
                     data, received, _, _ = socket.recv_fds(
@@ -806,8 +1294,6 @@ class Broker:
                 os.waitpid(pid, 0)
             except ChildProcessError:
                 pass
-            with self._cond:
-                self._bundle_pid = None
 
         try:
             if error is not None:
@@ -824,22 +1310,16 @@ class Broker:
             if ready != done['ready'] or not ready:
                 return {'error': 'bad_bundle'}
 
-            with self._cond:
-                # Re-check the generation under the lock: another publication
-                # cannot run while busy, but keep the gate semantics explicit.
-                if expected != self.bundle_generation:
-                    return {'error': 'stale_bundle'}
-                previous = self.bundle
-                new_generation = self.bundle_generation + 1
-                self.bundle = (sealed_fd, done['size'], by_rev)
-                self.bundle_generation = new_generation
-                sealed_fd = None
-            if previous:
-                os.close(previous[0])
-            return {'generation': new_generation, 'ready': ready}
+            generation, _ready = self._commit_bundle(
+                expected, sealed_fd, done['size'], by_rev, ready)
+            sealed_fd = None
+            if generation is None:
+                return {'error': 'stale_bundle'}
+            return {'generation': generation, 'ready': ready}
         finally:
             with self._cond:
                 self._bundle_busy = False
+                self._cond.notify_all()
             if sealed_fd is not None:
                 os.close(sealed_fd)
             try:
@@ -847,46 +1327,218 @@ class Broker:
             except OSError:
                 pass
 
-    def acquire_pair_via(self, left_window, right_window, deliver):
-        left = _validate_window(left_window)
-        right = _validate_window(right_window)
+    def _run_ticketed(self, published):
+        """Verify one accepted ticketed publication, replacing a lost worker.
+
+        The publication keeps its original ``expected`` and its one slot; the
+        producer keeps writing to the original FIFO descriptor.  A verifier
+        that dies without a conclusion is replaced exactly once, resuming from
+        the bytes the first attempt already staged.  A second loss discards
+        the attempt, keeps the installed bundle and frees the slot.
+        """
+        ticket = published['ticket']
+        attempt = 0
+        while attempt < MAX_BUNDLE_ATTEMPTS:
+            attempt += 1
+            try:
+                verifier = BundleVerifier(
+                    published['path'], published['outer_sha'],
+                    published['fd'], published['keeper']).start()
+            except OSError:
+                # No verifier could be created at all: treat it as a loss so
+                # the single replacement still applies.
+                if attempt < MAX_BUNDLE_ATTEMPTS:
+                    continue
+                self._finish_waiters(published, error='bundle_failed')
+                return {'error': 'bundle_worker_lost', 'attempt': attempt}
+            with self._cond:
+                if self._bundle_pending is not published or self._closing:
+                    verifier.close()
+                    return {'error': 'bundle_failed', 'attempt': attempt}
+                self._verifier = verifier
+                published['attempt'] = attempt
+                self._cond.notify_all()
+            try:
+                outcome = self._collect_verifier(verifier, published)
+            finally:
+                with self._cond:
+                    if self._verifier is verifier:
+                        self._verifier = None
+                    self._cond.notify_all()
+            if isinstance(outcome, VerifierLost):
+                verifier.reap()
+                if attempt < MAX_BUNDLE_ATTEMPTS:
+                    # Same publication, same slot, same expected: the
+                    # replacement starts where this attempt stopped.
+                    continue
+                self._finish_waiters(published, error='bundle_failed')
+                return {'error': 'bundle_worker_lost', 'attempt': attempt}
+            if outcome is _ABANDONED:
+                # The publication was abandoned underneath us; stop the
+                # child rather than let it hold the FIFO read end.
+                verifier.close()
+                return {'error': 'bundle_failed', 'attempt': attempt}
+            error, done, entries, sealed_fd = outcome
+            verifier.reap()
+            if error is not None:
+                # A conclusion, even a rejection, is final; it is never
+                # retried.  The installed bundle is untouched.
+                self._finish_waiters(published, error='bundle_failed')
+                return {'error': error, 'attempt': attempt}
+            by_rev = {}
+            ready = 0
+            for record in entries:
+                if record['usable']:
+                    by_rev[record['rev']] = record
+                    ready += 1
+            if ready != done['ready'] or not ready:
+                os.close(sealed_fd)
+                self._finish_waiters(published, error='bundle_failed')
+                return {'error': 'bad_bundle', 'attempt': attempt}
+            generation, _ready = self._commit_bundle(
+                published['expected'], sealed_fd, done['size'], by_rev, ready)
+            if generation is None:
+                # The generation moved while this read was in flight; the
+                # accepted publication can no longer satisfy its CAS.
+                os.close(sealed_fd)
+                self._finish_waiters(published, error='bundle_failed')
+                return {'error': 'stale_bundle', 'attempt': attempt}
+            self._finish_waiters(published, generation=generation,
+                                 fd=self.bundle[0], records=by_rev)
+            return {'generation': generation, 'ready': ready,
+                    'attempt': attempt}
+        raise AssertionError('unreachable')
+
+    def _collect_verifier(self, verifier, published):
+        """Await one attempt's full conclusion.
+
+        Returns ``(error, done, entries, sealed_fd)`` or a VerifierLost
+        instance when the child exited before concluding.  A source stalled
+        before EOF is not a loss: the wait simply continues.
+        """
+        entries = []
+        sealed_fd = None
+        while True:
+            try:
+                data = verifier.wait()
+            except VerifierLost:
+                return VerifierLost()
+            if data is None:
+                with self._cond:
+                    if self._bundle_pending is not published or self._closing:
+                        return _ABANDONED
+                continue
+            try:
+                message = json.loads(data)
+                if not isinstance(message, dict):
+                    raise ValueError
+            except (ValueError, json.JSONDecodeError):
+                if sealed_fd is not None:
+                    os.close(sealed_fd)
+                return 'bad_bundle', None, None, None
+            if 'error' in message:
+                if sealed_fd is not None:
+                    os.close(sealed_fd)
+                error = message['error'] if isinstance(
+                    message['error'], str) else 'bad_bundle'
+                return error, None, None, None
+            if 'entries' in message:
+                if not isinstance(message['entries'], list):
+                    return 'bad_bundle', None, None, None
+                entries.extend(message['entries'])
+                continue
+            if message.get('done'):
+                if not _is_int(message.get('size')) or \
+                        not _is_int(message.get('ready')):
+                    return 'bad_bundle', None, None, None
+                received = verifier.take_fds()
+                if len(received) != 1:
+                    for extra in received:
+                        os.close(extra)
+                    return 'bad_bundle', None, None, None
+                sealed_fd = received[0]
+                return None, message, entries, sealed_fd
+            return 'bad_bundle', None, None, None
+
+    def _commit_bundle(self, expected, sealed_fd, size, by_rev, ready):
         with self._cond:
-            if self.bundle is None:
-                raise BundleError('pair_unavailable')
-            fd, _size, records = self.bundle
-            # A revision qualifies only when it lies inside both closed windows
-            # and each side's verification mode is permitted: a direct axis
-            # satisfies every device, while a repaired axis needs that side's
-            # explicit allow_repair.  The greatest qualifying revision wins.
-            candidates = []
-            for rev, record in records.items():
-                if not (_window_contains(left, rev)
-                        and _window_contains(right, rev)):
-                    continue
-                if record['left_mode'] == 'repaired' and not left[2]:
-                    continue
-                if record['right_mode'] == 'repaired' and not right[2]:
-                    continue
-                candidates.append(rev)
-            if not candidates:
-                raise BundleError('pair_unavailable')
-            rev = max(candidates)
-            record = records[rev]
-            pair_fd = os.open(
-                f'/proc/self/fd/{fd}', os.O_RDONLY | os.O_CLOEXEC
-            )
-            generation = self.bundle_generation
-            offset = record['offset']
-            pair_size = 2 * record['n']
-            metadata = {
-                'generation': generation,
-                'revision': rev,
-                'left_size': record['n'],
-                'size': pair_size,
-                'sha256': record['sha256'],
-                'left_mode': record['left_mode'],
-                'right_mode': record['right_mode'],
-            }
+            # Re-check the generation under the lock: another publication
+            # cannot run while busy, but keep the gate semantics explicit.
+            if expected != self.bundle_generation:
+                return None, ready
+            previous = self.bundle
+            new_generation = self.bundle_generation + 1
+            self.bundle = (sealed_fd, size, by_rev)
+            self.bundle_generation = new_generation
+        if previous:
+            os.close(previous[0])
+        return new_generation, ready
+
+    def _finish_waiters(self, published, generation=None, error=None,
+                        fd=None, records=None):
+        with self._cond:
+            if self._bundle_pending is not published:
+                return
+            self._bundle_pending = None
+            waiters = [entry for entries in self._pair_waiters.values()
+                       for entry in entries if entry['ticket'] ==
+                       published['ticket']]
+            for entry in waiters:
+                entry['done'] = True
+                entry['generation'] = generation
+                entry['error'] = error
+                entry['records'] = records
+                if fd is not None:
+                    try:
+                        # Each waiter owns an independent descriptor: a later
+                        # commit may close the installed bundle's fd.
+                        entry['fd'] = os.dup(fd)
+                    except OSError:
+                        entry['fd'] = None
+                        entry['error'] = 'bundle_failed'
+            for entry in waiters:
+                entry['event'].set()
+            self._cond.notify_all()
+
+    def bundle_status(self, ticket):
+        if not isinstance(ticket, str) or not TICKET_RE.match(ticket):
+            raise BundleError('bad_request')
+        with self._cond:
+            published = self._bundle_pending
+            if published is None or published['ticket'] != ticket:
+                raise BundleError('bundle_not_pending')
+            verifier = self._verifier
+            pid = verifier.pid if verifier is not None else None
+            return {'pid': pid, 'attempt': published['attempt']}
+
+    def _select_pair(self, left, right, records):
+        """Choose the greatest revision both windows and modes allow."""
+        candidates = []
+        for rev, record in records.items():
+            if not (_window_contains(left, rev)
+                    and _window_contains(right, rev)):
+                continue
+            if record['left_mode'] == 'repaired' and not left[2]:
+                continue
+            if record['right_mode'] == 'repaired' and not right[2]:
+                continue
+            candidates.append(rev)
+        return max(candidates) if candidates else None
+
+    def _deliver_pair(self, pair_fd, generation, record, deliver):
+        """Copy one revision's pair out of an already-duplicated bundle fd."""
+        rev = record['rev']
+        offset = record['offset']
+        pair_size = 2 * record['n']
+        metadata = {
+            'generation': generation,
+            'revision': rev,
+            'left_size': record['n'],
+            'size': pair_size,
+            'sha256': record['sha256'],
+            'left_mode': record['left_mode'],
+            'right_mode': record['right_mode'],
+        }
         # Extract just this revision's pair into its own sealed descriptor.
         # The copy runs entirely in the kernel, so the pair bytes never enter
         # the broker's address space and later bundle commits cannot affect
@@ -925,13 +1577,105 @@ class Broker:
             fcntl.fcntl(independent, fcntl.F_ADD_SEALS, SEALS)
             sealed = os.dup(independent)
         finally:
-            os.close(pair_fd)
             os.close(independent)
         raw = json.dumps(metadata).encode()
         try:
             deliver(raw, [sealed])
         finally:
             os.close(sealed)
+
+    def acquire_pair_via(self, left_window, right_window, deliver):
+        left = _validate_window(left_window)
+        right = _validate_window(right_window)
+        with self._cond:
+            # Ordinary acquisition always reads the last committed bundle,
+            # even while a new publication is verifying or being replaced.
+            if self.bundle is None:
+                raise BundleError('pair_unavailable')
+            fd, _size, records = self.bundle
+            # A revision qualifies only when it lies inside both closed windows
+            # and each side's verification mode is permitted: a direct axis
+            # satisfies every device, while a repaired axis needs that side's
+            # explicit allow_repair.  The greatest qualifying revision wins.
+            rev = self._select_pair(left, right, records)
+            if rev is None:
+                raise BundleError('pair_unavailable')
+            generation = self.bundle_generation
+            record = records[rev]
+            # Duplicate while the lock still guarantees this bundle fd is
+            # current; a later commit may close it once the lock is released.
+            pair_fd = os.open(
+                f'/proc/self/fd/{fd}', os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            self._deliver_pair(pair_fd, generation, record, deliver)
+        finally:
+            os.close(pair_fd)
+
+    def acquire_pair_wait_via(self, left_window, right_window, ticket,
+                              deliver, connection):
+        """Wait for one tentatively-accepted publication, then tailor a pair.
+
+        Only the publication registered at wait time matters: a replacement
+        verifier does not cancel the wait, and a later publication cannot
+        satisfy it.  On success the pair is chosen from that publication's
+        committed package only, so an older installed bundle is never a
+        fallback.
+        """
+        left = _validate_window(left_window)
+        right = _validate_window(right_window)
+        if not isinstance(ticket, str) or not TICKET_RE.match(ticket):
+            raise BundleError('bad_request')
+        entry = {'event': Event(), 'ticket': ticket, 'connection': connection,
+                 'done': False, 'generation': None, 'error': None,
+                 'fd': None, 'records': None}
+        with self._cond:
+            published = self._bundle_pending
+            if published is None or published['ticket'] != ticket:
+                raise BundleError('bundle_not_pending')
+            self._pair_waiters.setdefault(connection, []).append(entry)
+        try:
+            deliver(json.dumps({'waiting': True}).encode())
+            while not entry['event'].wait(0.2):
+                with self._cond:
+                    registered = entry in self._pair_waiters.get(
+                        connection, ())
+                if not registered:
+                    # Disconnection cancels the registration.
+                    return
+            generation = entry['generation']
+            error = entry['error']
+            fd = entry['fd']
+            records = entry['records']
+            entry['fd'] = None
+            try:
+                if error is not None:
+                    deliver(json.dumps({'error': error}).encode())
+                    return
+                # Choose only from the package this publication actually
+                # committed; an older installed revision is never a
+                # fallback.
+                chosen = self._select_pair(left, right, records)
+                if chosen is None:
+                    deliver(json.dumps({'error': 'pair_unavailable'}).encode())
+                    return
+                self._deliver_pair(fd, generation, records[chosen], deliver)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+        finally:
+            with self._cond:
+                entries = self._pair_waiters.get(connection)
+                if entries and entry in entries:
+                    entries.remove(entry)
+                    if not entries:
+                        self._pair_waiters.pop(connection, None)
+                leftover = entry['fd']
+                entry['fd'] = None
+            if leftover is not None:
+                try:
+                    os.close(leftover)
+                except OSError:
+                    pass
 
     # -- online source switching -------------------------------------------
 
@@ -1037,6 +1781,9 @@ class Broker:
                         waiters.remove(entry)
                     except ValueError:
                         pass
+            # Dropping a pair-wait registration cancels the wait; the blocked
+            # request thread notices its entry vanished and returns quietly.
+            self._pair_waiters.pop(connection, None)
 
 
 def trial_read(candidate, digest):
@@ -1224,14 +1971,27 @@ class Handler(socketserver.BaseRequestHandler):
                         obj.get('path'),
                         obj.get('expected'),
                         obj.get('sha256'),
+                        ticket=obj.get('ticket'),
                     )
+                elif op == 'bundle_status':
+                    result = self.server.broker.bundle_status(
+                        obj.get('ticket'))
                 elif op == 'acquire_pair':
                     try:
-                        self.server.broker.acquire_pair_via(
-                            obj.get('left'),
-                            obj.get('right'),
-                            lambda payload, fds: finish(payload, fds),
-                        )
+                        if 'pending' in obj:
+                            self.server.broker.acquire_pair_wait_via(
+                                obj.get('left'),
+                                obj.get('right'),
+                                obj.get('pending'),
+                                lambda payload, fds=(): finish(payload, fds),
+                                connection,
+                            )
+                        else:
+                            self.server.broker.acquire_pair_via(
+                                obj.get('left'),
+                                obj.get('right'),
+                                lambda payload, fds: finish(payload, fds),
+                            )
                     except (BundleError, ValueError, OSError, RuntimeError) as error:
                         finish({'error': str(error)})
                     return
@@ -1317,7 +2077,8 @@ def exchange(connection, op, **fields):
     data, fds, flags, _ = socket.recv_fds(connection, 1024, 1)
     try:
         result = json.loads(data)
-        wanted = int(op in ('acquire', 'acquire_pair') and 'error' not in result)
+        wanted = int(op in ('acquire', 'acquire_pair') and 'error' not in result
+                     and 'pending' not in fields and not result.get('waiting'))
         if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(fds) != wanted:
             raise ValueError('invalid snapshot reply')
         if fds:

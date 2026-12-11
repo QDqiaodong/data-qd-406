@@ -84,6 +84,37 @@ time, so an overlapping request with the right generation gets `bundle_busy`.
 Any failure leaves the installed bundle untouched. On success the reply is
 `{"generation": n, "ready": k}` with `k` the number of deliverable revisions.
 
+#### Resumable FIFO publications (`ticket`)
+
+A FIFO publication may carry an optional `ticket` of 1–48 ASCII letters,
+digits, hyphens or underscores. A ticket is refused (`bad_request`) for a
+regular-file or any other non-FIFO source, and for a malformed value. The
+ticket binds one publication to one verifier process, so an operator can ask
+`bundle_status` which process is currently responsible for it:
+
+- `bundle_status` — `{"ticket": ...}` replies `{"pid": p, "attempt": n}` with
+  the current verifier PID and its verify ordinal, or `{"pid": null, ...}`
+  between attempts or once the conclusion has been reached. A ticket with no
+  outstanding publication is `bundle_not_pending`; a malformed ticket is
+  `bad_request`.
+
+If the verifier process exits unexpectedly before reaching a complete
+conclusion, the broker takes over the same publication exactly once. The
+publication keeps its original `expected`, occupies its original slot and is
+still fed through the original single-shot FIFO write end — the producer does
+not reopen or resend anything. The replacement resumes from the bytes the
+first attempt had already staged in a broker-held memfd, so no byte of the
+one-shot source is consumed twice and none written during the handover is
+lost. The complete package only becomes effective once every write end has
+closed and a real EOF has been read.
+
+A complete verification that rejected the bundle (for example `bad_bundle`)
+is reused as-is and is never retried. A second unexpected exit before a
+conclusion reports `bundle_worker_lost`, keeps the previously installed bundle
+and frees the slot. An accepted publication replies exactly once on its
+original connection with its usual success or error fields plus `attempt`,
+the ordinal (1 or 2) of the verification attempt that actually finished.
+
 ### `acquire_pair`
 
 Each side supplies `[min_rev, max_rev, allow_repair]` (closed bounds, boolean
@@ -96,6 +127,26 @@ a `repaired` axis requires that side's `allow_repair`. No match is
 left then right, with `sha256` over the concatenation. Descriptors already
 handed out keep returning their original bytes after later commits.
 
+### Debug devices and `pending`
+
+`acquire_pair` may combine its normal `left` and `right` windows with
+`pending`, the ticket of an outstanding publication. The broker first replies
+`{"waiting": true}`; the device then sends nothing more until the final
+result arrives, and disconnecting cancels the registration. The wait is bound
+to the publication registered at that moment: a verifier replacement does not
+cancel it and a later publication cannot satisfy it. On success the pair is
+selected by the requesting device's own two windows and `allow_repair` flags
+from the package that publication actually committed, and the reply is the
+usual pair metadata plus an independent sealed FD. If that package has no
+matching revision the result is `pair_unavailable` even when the previously
+installed bundle would have matched. A failed publication reports
+`bundle_failed`, an unknown ticket `bundle_not_pending` and malformed
+arguments `bad_request`.
+
+Ordinary `acquire_pair` and `acquire` never wait: during a verification or a
+verifier replacement they keep returning the last committed content, with the
+original compare-and-set, `bundle_busy` and unticketed semantics unchanged.
+
 ### Isolation and the 64 MiB budget
 
 Each bundle is read and authenticated in a short-lived forked child, so a FIFO
@@ -103,7 +154,9 @@ paused before its final EOF blocks only that child; `acquire`, `acquire_pair`,
 `source_status` and the switch protocol keep answering promptly. Verified pair
 bytes are written straight into a sealed kernel memfd and pair descriptors are
 produced with kernel-side `copy_file_range`, so neither the bundle bytes nor a
-delivered pair ever enter the broker's user-space address space.
+delivered pair ever enter the broker's user-space address space. Ticketed
+verifiers stage the raw source with `splice` into a broker-held memfd for the
+same reason; that memfd, not the broker heap, holds the resumable prefix.
 
 glibc otherwise reserves a large virtual malloc arena (and Python an 8 MiB
 stack) per thread, which would exhaust the 64 MiB virtual-address budget
