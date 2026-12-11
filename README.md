@@ -1,8 +1,78 @@
 # Sealed calibration snapshot broker
 
-A trusted local Unix sequence-packet broker stages a candidate file after checking its size and expected SHA-256, then installs it as a sealed Linux memfd. Existing clients can acquire independent read-only descriptors through `SCM_RIGHTS`. A client holding an older descriptor can still read its generation after replacement or removal of the candidate file. Generation updates are compare-and-set. An invalid candidate leaves the current generation usable. The broker keeps the active state in memory, bounds each snapshot at 64 KiB and expects operators to use a private socket directory.
+A trusted local Unix sequence-packet broker stages a candidate source after
+checking its size and expected SHA-256, then installs it as a sealed Linux
+memfd. Existing clients can acquire independent read-only descriptors through
+`SCM_RIGHTS`. A client holding an older descriptor can still read its
+generation after the source is replaced. Generation updates are
+compare-and-set. The broker bounds each snapshot at 64 KiB and expects
+operators to use a private socket directory.
 
-Python 3.11 on Linux with `memfd_create`, `/proc` and Unix descriptor transfer. The synthetic demo proves that one connection can read both generations, with `first` on the old descriptor and `second` on the new one.
+## Sources and worker processes
+
+Each source path (a regular file or a FIFO) is served by a dedicated worker
+process. The worker owns the read end of the source and performs the blocking
+reads on behalf of publish requests, so a source that opens but never finishes
+sending its bytes can stall a single publish without freezing the broker or
+any other connection. The service process PID and socket stay alive for the
+whole lifetime of the broker.
+
+Forked workers close every inherited client and internal socket descriptor,
+so a long-lived worker never interferes with the broker's live connections.
+
+## Request protocol
+
+All requests and replies are JSON packets on a `SOCK_SEQPACKET` Unix socket.
+`acquire` and watch deliveries additionally carry one read-only memfd via
+`SCM_RIGHTS`.
+
+- `publish` — compare-and-set publication using the current source's size and
+  the supplied SHA-256; replies `{"generation": n}` or an `error`.
+- `acquire` — immediate reply with the current generation's metadata and an
+  independent sealed read-only descriptor.
+- `source_status` — replies `{"epoch": e, "worker_pid": pid}`. The first
+  source starts at epoch 1.
+- `switch_source` — `{"candidate": <absolute local path>, "sha256": ...}`.
+  The candidate is opened and read in an isolated trial process without
+  disturbing the serving source; trial bytes never publish. On success the
+  epoch increments, a new worker takes over, and the reply is
+  `{"epoch": e, "worker_pid": pid}`. Failures (bad size/digest, missing or
+  non-regular/non-FIFO path, relative path) return an `error` and leave the
+  epoch and worker unchanged. Only one switch runs at a time; an overlapping
+  request gets `{"error": "switch_busy"}`.
+- `watch` — `{"after": n}`, where `n` must equal the generation registered at
+  that moment. It first replies `{"watching": true}`, then, when the first
+  generation greater than `n` commits, pushes exactly one acquire-shaped
+  packet with a fresh independent read-only descriptor. Pre-registration
+  generations, trial bytes and cancelled publishes never trigger a delivery.
+  Disconnecting cancels a watch; the client sends no further requests while
+  watching.
+
+## Online switching semantics
+
+When a switch succeeds, every publish still unfinished on the old source
+receives `{"error": "source_retired"}` once on its original connection, the
+old worker is closed and reaped, and even if the rest of the old bytes later
+arrive they cannot commit. A rejected switch leaves such a publish free to
+complete normally. Already committed generations and descriptors handed out
+earlier remain valid, and generation numbers keep increasing with the same
+compare-and-set meaning across epochs.
+
+While a trial read is in progress, `acquire`, `source_status` and other
+switch requests on separate connections keep answering promptly; the
+switch-success reply, the `source_retired` reply and the old worker exit all
+land within the operational time budget after the candidate reaches EOF.
+
+## Concurrency model
+
+A `SOCK_SEQPACKET` connection is driven by one thread per direction: the
+handler thread only reads requests and the sender thread only writes replies,
+while the actual work runs on per-request worker threads that communicate over
+an internal socket pair. Client code should likewise avoid issuing concurrent
+blocking calls on a single connection from multiple threads; give each
+long-lived or blocking operation its own connection.
+
+Python 3.11 on Linux with `memfd_create`, `SOCK_SEQPACKET` and `SCM_RIGHTS`.
 
 ```sh
 python3 -B -m unittest -v
