@@ -30,6 +30,10 @@ All requests and replies are JSON packets on a `SOCK_SEQPACKET` Unix socket.
   the supplied SHA-256; replies `{"generation": n}` or an `error`.
 - `acquire` — immediate reply with the current generation's metadata and an
   independent sealed read-only descriptor.
+- `publish_bundle` — authenticate and install a CAL1 calibration bundle for
+  dual-axis commissioning.  See [Calibration bundles](#calibration-bundles).
+- `acquire_pair` — select and deliver one revision's left/right pair from the
+  installed bundle.  See [Calibration bundles](#calibration-bundles).
 - `source_status` — replies `{"epoch": e, "worker_pid": pid}`. The first
   source starts at epoch 1.
 - `switch_source` — `{"candidate": <absolute local path>, "sha256": ...}`.
@@ -47,6 +51,66 @@ All requests and replies are JSON packets on a `SOCK_SEQPACKET` Unix socket.
   generations, trial bytes and cancelled publishes never trigger a delivery.
   Disconnecting cancels a watch; the client sends no further requests while
   watching.
+
+## Calibration bundles
+
+`publish_bundle` and `acquire_pair` serve dual-axis commissioning alongside the
+original single-snapshot protocol; the two subsystems keep independent
+compare-and-set generations and never interfere with each other.
+
+### Bundle format and `publish_bundle`
+
+`publish_bundle` takes a trusted local absolute `path` (a regular file or
+FIFO), an `expected` bundle generation (starting at 0) and the lowercase
+hexadecimal `sha256` of the directory bytes. A bundle is:
+
+1. the four-byte magic `CAL1`;
+2. a four-byte little-endian unsigned directory length;
+3. that many bytes of UTF-8 JSON directory, at most 256 KiB, holding 1–1024
+   entries `[rev, n, [lenL, lenR, lenP], [shaL, shaR, shaP]]` with distinct
+   revisions 1–65535 and an axis byte count `n` of 1–32768;
+4. in entry order, three zlib frames (left, right, XOR parity) whose encoded
+   lengths are 1–33024 and whose decoded bytes match the catalogued digests.
+
+Every frame must be exactly one complete zlib stream with no trailing data,
+the declared decoded length and digest, or that frame alone is unusable.
+A revision is deliverable when both axes verify directly, or when exactly one
+axis is unusable and the parity frame plus the other verified axis reproduce
+it, confirmed against the missing axis's catalogued digest. Any outer boundary
+error (bad magic, bad directory, missing or trailing bytes) is `bad_bundle`; a
+bundle with no deliverable revision is `no_usable_revision`. A wrong
+`expected` generation is `stale_bundle` and at most one bundle read runs at a
+time, so an overlapping request with the right generation gets `bundle_busy`.
+Any failure leaves the installed bundle untouched. On success the reply is
+`{"generation": n, "ready": k}` with `k` the number of deliverable revisions.
+
+### `acquire_pair`
+
+Each side supplies `[min_rev, max_rev, allow_repair]` (closed bounds, boolean
+last). The broker chooses the greatest revision inside both windows whose
+verification modes each side permits — a `direct` axis always qualifies while
+a `repaired` axis requires that side's `allow_repair`. No match is
+`pair_unavailable`; malformed windows are `bad_request`. The reply carries
+`generation, revision, left_size, size, sha256, left_mode, right_mode` (modes
+`direct`/`repaired`) and one independent sealed read-only FD whose bytes are
+left then right, with `sha256` over the concatenation. Descriptors already
+handed out keep returning their original bytes after later commits.
+
+### Isolation and the 64 MiB budget
+
+Each bundle is read and authenticated in a short-lived forked child, so a FIFO
+paused before its final EOF blocks only that child; `acquire`, `acquire_pair`,
+`source_status` and the switch protocol keep answering promptly. Verified pair
+bytes are written straight into a sealed kernel memfd and pair descriptors are
+produced with kernel-side `copy_file_range`, so neither the bundle bytes nor a
+delivered pair ever enter the broker's user-space address space.
+
+glibc otherwise reserves a large virtual malloc arena (and Python an 8 MiB
+stack) per thread, which would exhaust the 64 MiB virtual-address budget
+before any real memory is touched. The broker therefore calls
+`mallopt(M_ARENA_MAX, 1)` and sets a bounded thread stack at startup, keeping
+the service process near its ~20 MiB resident footprint even with 1024
+revisions and four concurrent connections.
 
 ## Online switching semantics
 
