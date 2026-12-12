@@ -9,6 +9,7 @@ so an operator can replace a stalled source online with
 """
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -16,11 +17,13 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
 import socket
 import socketserver
 import stat as stat_module
 import struct
+import tempfile
 import time as _time
 import zlib
 from threading import Condition, Event, Lock as _Lock
@@ -110,6 +113,10 @@ class BundleError(Exception):
     """A bundle publication error carrying the protocol error code."""
 
 
+class StorageFull(BundleError):
+    """The bundle work volume cannot stage or install this candidate."""
+
+
 class VerifierLost(Exception):
     """A bundle verifier exited before reaching a complete conclusion."""
 
@@ -169,6 +176,27 @@ def _xor_bytes(left, right):
             ^ int.from_bytes(right, 'little')).to_bytes(len(left), 'little')
 
 
+def _write_all(fd, data):
+    """Write every byte of ``data`` to ``fd``, mapping ENOSPC to StorageFull."""
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view[:65536])
+        except OSError as error:
+            if error.errno == errno.ENOSPC:
+                raise StorageFull('storage_full')
+            raise
+        view = view[written:]
+
+
+def _remove_tree(path):
+    """Best-effort recursive removal of a work-directory entry."""
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _parse_directory(raw, outer_sha):
     """Validate the JSON directory and return its ordered entries."""
     if hashlib.sha256(raw).hexdigest() != outer_sha:
@@ -203,17 +231,23 @@ def _parse_directory(raw, outer_sha):
     return normalized
 
 
-def _bundle_child_main(path, control_fd, outer_sha):
+def _bundle_child_main(path, control_fd, outer_sha, work_dir=None,
+                       cand_dir=None):
     """Read and authenticate one bundle in an isolated child process.
 
     The child never holds broker client sockets and only streams the source;
-    a FIFO stalled before EOF therefore blocks this process alone.  Verified
-    pair bytes are written straight into a sealed memfd (kernel memory), so
-    the 1024-revision case keeps the service process's user-space footprint
-    small.
+    a FIFO stalled before EOF therefore blocks this process alone.  In the
+    default mode verified pair bytes are written straight into a sealed memfd
+    (kernel memory).  With a bundle work directory each deliverable revision
+    is instead written to its own regular file on the broker-exclusive work
+    volume, so the candidate occupies that volume's real capacity and an
+    ENOSPC write is reported as ``storage_full``; the files are unlinked on
+    any failure so the failed candidate's space is returned before the reply.
     """
     control = socket.socket(fileno=control_fd)
     source = -1
+    store = -1
+    work_fds = {}  # rev -> open descriptor on the per-revision work file
     try:
         source = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     except OSError:
@@ -230,9 +264,10 @@ def _bundle_child_main(path, control_fd, outer_sha):
         directory_raw = _read_exact(source, directory_len)
         entries = _parse_directory(directory_raw, outer_sha)
 
-        store = os.memfd_create(
-            'calibration-bundle', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
-        )
+        if work_dir is None:
+            store = os.memfd_create(
+                'calibration-bundle', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+            )
         offset = 0
         usable = []
         all_entries = []
@@ -268,12 +303,37 @@ def _bundle_child_main(path, control_fd, outer_sha):
                 digest_pair = None
                 if pair is not None:
                     hasher = hashlib.sha256()
-                    for axis in pair:
-                        view = memoryview(axis)
-                        while view:
-                            written = os.write(store, view[:65536])
-                            view = view[written:]
-                        hasher.update(axis)
+                    if work_dir is None:
+                        for axis in pair:
+                            view = memoryview(axis)
+                            while view:
+                                written = os.write(store, view[:65536])
+                                view = view[written:]
+                            hasher.update(axis)
+                    else:
+                        # One regular file per deliverable revision on the
+                        # exclusive work volume.  The descriptor is handed to
+                        # the broker in the matching entries chunk; the broker
+                        # renames the file into place on commit.
+                        file_path = os.path.join(cand_dir, f'pair-{rev}.bin')
+                        try:
+                            work_fd = os.open(
+                                file_path,
+                                os.O_RDWR | os.O_CREAT | os.O_EXCL
+                                | os.O_CLOEXEC, 0o600)
+                        except OSError as error:
+                            if error.errno == errno.ENOSPC:
+                                raise StorageFull('storage_full')
+                            raise BundleError('bad_bundle')
+                        try:
+                            for axis in pair:
+                                _write_all(work_fd, axis)
+                                hasher.update(axis)
+                        except BaseException:
+                            os.close(work_fd)
+                            work_fds.pop(rev, None)
+                            raise
+                        work_fds[rev] = work_fd
                     digest_pair = hasher.hexdigest()
                     usable.append(rev)
 
@@ -297,32 +357,71 @@ def _bundle_child_main(path, control_fd, outer_sha):
             if not usable:
                 raise BundleError('no_usable_revision')
 
-            fcntl.fcntl(store, fcntl.F_ADD_SEALS, SEALS)
-            sealed = os.open(
-                f'/proc/self/fd/{store}', os.O_RDONLY | os.O_CLOEXEC
-            )
-            os.close(store)
-            store = -1
-            for start in range(0, len(all_entries), ENTRY_CHUNK):
+            if work_dir is None:
+                fcntl.fcntl(store, fcntl.F_ADD_SEALS, SEALS)
+                sealed = os.open(
+                    f'/proc/self/fd/{store}', os.O_RDONLY | os.O_CLOEXEC
+                )
+                os.close(store)
+                store = -1
+                for start in range(0, len(all_entries), ENTRY_CHUNK):
+                    control.sendall(json.dumps({
+                        'entries': all_entries[start:start + ENTRY_CHUNK]
+                    }).encode())
+                socket.send_fds(
+                    control,
+                    [json.dumps({'done': True, 'size': offset,
+                                 'ready': len(usable)}).encode()],
+                    [sealed],
+                )
+                os.close(sealed)
+            else:
+                # Stream entry chunks with one accompanying work-file
+                # descriptor per usable revision in the same order.
+                for start in range(0, len(all_entries), ENTRY_CHUNK):
+                    chunk = all_entries[start:start + ENTRY_CHUNK]
+                    chunk_fds = [work_fds[record['rev']]
+                                 for record in chunk if record['usable']]
+                    socket.send_fds(
+                        control,
+                        [json.dumps({'entries': chunk}).encode()],
+                        chunk_fds,
+                    )
                 control.sendall(json.dumps({
-                    'entries': all_entries[start:start + ENTRY_CHUNK]
+                    'done': True, 'size': offset, 'ready': len(usable)
                 }).encode())
-            socket.send_fds(
-                control,
-                [json.dumps({'done': True, 'size': offset,
-                             'ready': len(usable)}).encode()],
-                [sealed],
-            )
-            os.close(sealed)
+                # The broker now owns duplicates through SCM_RIGHTS; the
+                # child's own copies are closed in the finally block.
         finally:
+            for fd in work_fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             if store >= 0:
                 os.close(store)
+    except StorageFull as error:
+        try:
+            control.sendall(json.dumps({'error': str(error)}).encode())
+        except OSError:
+            pass
+        _remove_tree(cand_dir)
     except BundleError as error:
-        control.sendall(
-            json.dumps({'error': str(error)}).encode()
-        )
+        try:
+            control.sendall(
+                json.dumps({'error': str(error)}).encode()
+            )
+        except OSError:
+            pass
+        if work_dir is not None:
+            _remove_tree(cand_dir)
     except Exception:
-        control.sendall(json.dumps({'error': 'bad_bundle'}).encode())
+        try:
+            control.sendall(json.dumps({'error': 'bad_bundle'}).encode())
+        except OSError:
+            pass
+        if work_dir is not None:
+            _remove_tree(cand_dir)
     finally:
         try:
             os.close(source)
@@ -993,8 +1092,61 @@ class Worker:
         }
 
 
+class MemfdBundleStore:
+    """The default bundle storage: one sealed memfd for every pair.
+
+    The whole bundle lives in one kernel memfd and each revision record's
+    ``offset`` addresses its pair inside it.  Nothing here occupies any
+    user-configured work volume, so this mode keeps the original semantics
+    byte-for-byte.
+    """
+
+    def __init__(self, fd, records):
+        self.fd = fd
+        self.records = records
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+class WorkBundleStore:
+    """Bundle storage backed by regular files on the exclusive work volume.
+
+    Each deliverable revision owns one file holding its left/right pair, so
+    trimming a revision closes and unlinks that file and its capacity becomes
+    available immediately.  Descriptors already handed to devices are
+    independent sealed memfds, so their bytes never depend on these files.
+    """
+
+    def __init__(self, work_dir, records):
+        self.work_dir = work_dir
+        # records maps rev -> record; each record's 'path' names its file and
+        # 'fd' the broker's open read-only descriptor on it.
+        self.records = records
+
+    def close(self):
+        for record in self.records.values():
+            fd = record.pop('fd', None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            path = record.pop('path', None)
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+
 class Broker:
-    def __init__(self, candidate):
+    def __init__(self, candidate, bundle_work=None, work_capacity=None):
         self.candidate = Path(candidate)
         self._cond = Condition()
         self.generation = 0
@@ -1008,8 +1160,16 @@ class Broker:
         # Bundle ("CAL1") state, independent of the original snapshots:
         # bundle_generation is its own compare-and-set counter.
         self.bundle_generation = 0
-        self.bundle = None  # (fd, size, {rev: record})
+        self.bundle = None  # MemfdBundleStore or WorkBundleStore
         self._bundle_busy = False
+        # Optional broker-exclusive work volume for bundle data.  When set,
+        # committed pairs and in-flight candidate staging live as regular
+        # files under this directory and are bounded by its real capacity.
+        self.bundle_work = bundle_work
+        self._work_capacity = work_capacity
+        self._work_used = 0
+        if bundle_work is not None:
+            self._init_work_dir(bundle_work)
         # The one accepted ticketed publication, if any.  ``pid`` is the
         # verifier currently responsible for it (None between attempts) and
         # ``attempt`` the verify ordinal in force.
@@ -1018,6 +1178,33 @@ class Broker:
         self._closing = False
         # Debug devices registered with ``acquire_pair`` + ``pending``.
         self._pair_waiters = {}  # connection -> [entry]
+
+    def _init_work_dir(self, bundle_work):
+        """Prepare the exclusive work directory and derive its capacity.
+
+        The directory is created on demand and must remain an ordinary
+        directory owned by this broker; leftover candidate directories from an
+        earlier interrupted run are cleared because this run owns the volume.
+        """
+        os.makedirs(bundle_work, exist_ok=True)
+        if not os.path.isdir(bundle_work):
+            raise ValueError('bundle work path is not a directory')
+        if self._work_capacity is None:
+            stats = os.statvfs(bundle_work)
+            self._work_capacity = stats.f_frsize * stats.f_blocks
+        # The volume is broker-exclusive and only meaningful for this run, so
+        # clear broker-owned leftovers (candidate staging dirs and pair files)
+        # from an interrupted earlier run without touching anything else.
+        for name in os.listdir(bundle_work):
+            if name.startswith(('cand-', 'gen')):
+                target = os.path.join(bundle_work, name)
+                if os.path.isdir(target):
+                    _remove_tree(target)
+                else:
+                    try:
+                        os.unlink(target)
+                    except OSError:
+                        pass
 
     def close(self):
         with self._cond:
@@ -1054,8 +1241,8 @@ class Broker:
             worker.close()
         if active:
             os.close(active[0])
-        if bundle and bundle[0] is not None:
-            os.close(bundle[0])
+        if bundle is not None:
+            bundle.close()
         if pending is not None:
             _drop_stage(pending)
 
@@ -1158,6 +1345,10 @@ class Broker:
         # a regular-file bundle has no one-shot writer to protect.
         if ticket is not None and not stat_module.S_ISFIFO(mode):
             raise BundleError('bad_request')
+        # The work-volume mode serves ordinary files and resendable FIFOs;
+        # the resumable one-shot ticket machinery is exclusive to it.
+        if ticket is not None and self.bundle_work is not None:
+            raise BundleError('bad_request')
 
         with self._cond:
             # Compare-and-set is evaluated before the one-reader gate, so a
@@ -1214,7 +1405,244 @@ class Broker:
                 # and of the keeper read end; release both in every outcome.
                 _drop_stage(published)
 
+        if self.bundle_work is not None:
+            return self._run_unticketed_work(path, expected, outer_sha)
         return self._run_unticketed(path, expected, outer_sha)
+
+    def _run_unticketed_work(self, path, expected, outer_sha):
+        """Verify a candidate whose pair files live on the work volume."""
+        cand_dir = tempfile.mkdtemp(
+            prefix='cand-', dir=self.bundle_work)
+        parent_ctrl, child_ctrl = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET
+        )
+        parent_ctrl.set_inheritable(False)
+        child_ctrl.set_inheritable(False)
+        try:
+            pid = os.fork()
+        except BaseException:
+            parent_ctrl.close()
+            child_ctrl.close()
+            _remove_tree(cand_dir)
+            with self._cond:
+                self._bundle_busy = False
+            raise
+        if pid == 0:
+            try:
+                parent_ctrl.close()
+                # Drop every broker socket; the child only needs its control
+                # channel, the source and the work directory it writes to.
+                _close_inherited_fds(keep=(child_ctrl.fileno(),))
+                _bundle_child_main(
+                    path, child_ctrl.fileno(), outer_sha,
+                    work_dir=self.bundle_work, cand_dir=cand_dir)
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+        child_ctrl.close()
+        # Entry records arrive in chunks; usable entries carry one work-file
+        # descriptor each, in the same order.
+        entries = []
+        work_fds = []
+        done = None
+        error = None
+        try:
+            while error is None:
+                try:
+                    data, received, _, _ = socket.recv_fds(
+                        parent_ctrl, 65536, ENTRY_CHUNK
+                    )
+                except OSError:
+                    error = 'bad_bundle'
+                    break
+                if not data:
+                    error = 'bad_bundle'
+                    break
+                try:
+                    message = json.loads(data)
+                    if not isinstance(message, dict):
+                        raise ValueError
+                except (ValueError, json.JSONDecodeError):
+                    for extra in received:
+                        os.close(extra)
+                    error = 'bad_bundle'
+                    break
+                if 'error' in message:
+                    code = message['error']
+                    if not isinstance(code, str):
+                        code = 'bad_bundle'
+                    for extra in received:
+                        os.close(extra)
+                    error = code
+                    break
+                if 'entries' in message:
+                    if not isinstance(message['entries'], list):
+                        for extra in received:
+                            os.close(extra)
+                        error = 'bad_bundle'
+                        break
+                    usable_in_chunk = [record for record in message['entries']
+                                       if record.get('usable')]
+                    if len(received) != len(usable_in_chunk):
+                        for extra in received:
+                            os.close(extra)
+                        error = 'bad_bundle'
+                        break
+                    entries.extend(message['entries'])
+                    work_fds.extend(received)
+                    continue
+                if message.get('done'):
+                    done = message
+                    if received:
+                        for extra in received:
+                            os.close(extra)
+                        error = 'bad_bundle'
+                    break
+                error = 'bad_bundle'
+                break
+        finally:
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+
+        try:
+            if error is not None:
+                # The child already unlinks its files on failure, but make
+                # the reclamation unconditional: a verifier killed mid-write
+                # must still return every byte of the candidate before this
+                # reply leaves the broker.
+                for fd in work_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                _remove_tree(cand_dir)
+                return {'error': error}
+
+            by_rev = {}
+            ready = 0
+            cursor = 0
+            for record in entries:
+                if record['usable']:
+                    by_rev[record['rev']] = record
+                    ready += 1
+                    cursor += 1
+            if ready != done['ready'] or not ready \
+                    or len(work_fds) != ready:
+                for fd in work_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                _remove_tree(cand_dir)
+                return {'error': 'bad_bundle'}
+
+            generation, result = self._commit_work_bundle(
+                expected, cand_dir, entries, work_fds, done['size'], ready)
+            if generation is None:
+                # CAS moved while the read was in flight: the candidate never
+                # installs, so release its whole working set.
+                return result
+            return result
+        finally:
+            with self._cond:
+                self._bundle_busy = False
+                self._cond.notify_all()
+            try:
+                parent_ctrl.close()
+            except OSError:
+                pass
+
+    def _commit_work_bundle(self, expected, cand_dir, entries, work_fds,
+                            size, ready):
+        """Capacity-check and atomically install one work-volume bundle.
+
+        Returns ``(generation, reply)``.  On a compare-and-set mismatch or a
+        full work volume the candidate's files and descriptors are released
+        here, so the failed publication returns its space before the reply.
+        """
+        with self._cond:
+            if expected != self.bundle_generation:
+                stale = True
+            else:
+                stale = False
+                if self._work_used + size > self._work_capacity:
+                    full = True
+                else:
+                    full = False
+            if stale or full:
+                for fd in work_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                _remove_tree(cand_dir)
+                if stale:
+                    return None, {'error': 'stale_bundle'}
+                return None, {'error': 'storage_full'}
+
+            # Promote each revision's candidate file into the work directory.
+            records = {}
+            fd_by_rev = {}
+            installed_paths = []
+            usable_fds = 0
+            try:
+                for record in entries:
+                    if not record['usable']:
+                        continue
+                    rev = record['rev']
+                    final_path = os.path.join(
+                        self.bundle_work, f'gen{expected + 1}-rev{rev}.bin')
+                    src_path = os.path.join(cand_dir, f'pair-{rev}.bin')
+                    os.rename(src_path, final_path)
+                    installed_paths.append(final_path)
+                    # Each work file holds just this revision's pair, so its
+                    # bytes start at zero regardless of the child's cumulative
+                    # bundle offset.
+                    record['offset'] = 0
+                    record['path'] = final_path
+                    # The descriptors arrive in entry order, one per usable
+                    # record, independent of how many unusable records sit
+                    # between them.
+                    fd_by_rev[rev] = work_fds[usable_fds]
+                    usable_fds += 1
+                    records[rev] = record
+            except OSError:
+                for path in installed_paths:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                for fd in work_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                _remove_tree(cand_dir)
+                return None, {'error': 'bad_bundle'}
+
+            # The child's descriptors stay open as the installed read ends.
+            for rev, record in records.items():
+                record['fd'] = fd_by_rev[rev]
+
+            previous = self.bundle
+            new_generation = self.bundle_generation + 1
+            self.bundle = WorkBundleStore(self.bundle_work, records)
+            self.bundle_generation = new_generation
+            # Replacing the generation unlinks the previous bundle's files in
+            # previous.close() below, so its bytes must leave the accounting
+            # before the new package's bytes are charged.
+            if previous is not None:
+                self._work_used -= sum(
+                    2 * record['n'] for record in previous.records.values())
+            self._work_used += size
+        # The candidate directory is now empty; removing it frees no pair
+        # bytes but keeps the work volume tidy.
+        _remove_tree(cand_dir)
+        if previous is not None:
+            previous.close()
+        return new_generation, {'generation': new_generation, 'ready': ready}
 
     def _run_unticketed(self, path, expected, outer_sha):
         parent_ctrl, child_ctrl = socket.socketpair(
@@ -1404,7 +1832,7 @@ class Broker:
                 self._finish_waiters(published, error='bundle_failed')
                 return {'error': 'stale_bundle', 'attempt': attempt}
             self._finish_waiters(published, generation=generation,
-                                 fd=self.bundle[0], records=by_rev)
+                                 fd=self.bundle.fd, records=by_rev)
             return {'generation': generation, 'ready': ready,
                     'attempt': attempt}
         raise AssertionError('unreachable')
@@ -1468,10 +1896,10 @@ class Broker:
                 return None, ready
             previous = self.bundle
             new_generation = self.bundle_generation + 1
-            self.bundle = (sealed_fd, size, by_rev)
+            self.bundle = MemfdBundleStore(sealed_fd, by_rev)
             self.bundle_generation = new_generation
-        if previous:
-            os.close(previous[0])
+        if previous is not None:
+            previous.close()
         return new_generation, ready
 
     def _finish_waiters(self, published, generation=None, error=None,
@@ -1547,33 +1975,36 @@ class Broker:
             'calibration-pair', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
         )
         try:
-            # Copy with explicit, independently-advanced offsets so a transfer
-            # that needs more than one kernel call appends instead of
-            # re-anchoring the destination at zero.
             remaining = pair_size
             src_off = offset
             dst_off = 0
             while remaining:
                 try:
+                    # Explicit, independently-advanced offsets make a
+                    # multi-call transfer append rather than re-anchor.
                     moved = os.copy_file_range(
                         pair_fd, independent, remaining, src_off, dst_off
                     )
-                except OSError:
-                    # Some filesystems reject copy_file_range; sendfile works
-                    # between these file-backed descriptors as a fallback.
-                    before = os.lseek(independent, 0, os.SEEK_CUR)
-                    moved = os.sendfile(
-                        independent, pair_fd, src_off, remaining
-                    )
-                    # sendfile has no explicit destination offset; it uses the
-                    # descriptor's current position, which must stay in step.
-                    if os.lseek(independent, 0, os.SEEK_CUR) != before + moved:
-                        raise OSError('sendfile destination offset drift')
+                except OSError as error:
+                    # A work-volume regular file and a memfd live on
+                    # different "filesystems", so cross-device copies fall
+                    # back to sendfile.  sendfile has no explicit
+                    # destination offset, so position the descriptor at the
+                    # exact destination cursor before every call.
+                    if error.errno != errno.EXDEV:
+                        raise
+                    os.lseek(independent, dst_off, os.SEEK_SET)
+                    moved = os.sendfile(independent, pair_fd, src_off,
+                                        remaining)
                 if moved <= 0:
                     raise OSError('short pair copy')
                 remaining -= moved
                 src_off += moved
                 dst_off += moved
+            # The sendfile fallback advances the descriptor's own file
+            # offset; the descriptor handed to the client via SCM_RIGHTS
+            # shares that offset, so rewind to zero before sealing.
+            os.lseek(independent, 0, os.SEEK_SET)
             fcntl.fcntl(independent, fcntl.F_ADD_SEALS, SEALS)
             sealed = os.dup(independent)
         finally:
@@ -1592,7 +2023,8 @@ class Broker:
             # even while a new publication is verifying or being replaced.
             if self.bundle is None:
                 raise BundleError('pair_unavailable')
-            fd, _size, records = self.bundle
+            store = self.bundle
+            records = store.records
             # A revision qualifies only when it lies inside both closed windows
             # and each side's verification mode is permitted: a direct axis
             # satisfies every device, while a repaired axis needs that side's
@@ -1602,10 +2034,14 @@ class Broker:
                 raise BundleError('pair_unavailable')
             generation = self.bundle_generation
             record = records[rev]
-            # Duplicate while the lock still guarantees this bundle fd is
-            # current; a later commit may close it once the lock is released.
-            pair_fd = os.open(
-                f'/proc/self/fd/{fd}', os.O_RDONLY | os.O_CLOEXEC)
+            if isinstance(store, WorkBundleStore):
+                # Each work-volume revision is a separate file; duplicate its
+                # descriptor while the lock guarantees the store is current.
+                pair_fd = os.dup(record['fd'])
+            else:
+                # The memfd holds every pair; open an independent read end.
+                pair_fd = os.open(
+                    f'/proc/self/fd/{store.fd}', os.O_RDONLY | os.O_CLOEXEC)
         try:
             self._deliver_pair(pair_fd, generation, record, deliver)
         finally:
@@ -1676,6 +2112,64 @@ class Broker:
                     os.close(leftover)
                 except OSError:
                     pass
+
+    def trim_bundle(self, expected, min_rev, max_rev):
+        """Online-remove still-deliverable revisions of the current bundle.
+
+        Only the work-volume mode supports trimming and only the current
+        generation is ever touched: a mismatched code is ``stale_bundle``.
+        A trim that would remove the last deliverable revision is refused
+        wholesale with ``would_empty_bundle``.  Repeating an already-trimmed
+        range simply reports zero removals; the bundle code never changes.
+        """
+        if self.bundle_work is None:
+            raise BundleError('bad_request')
+        if not _is_int(expected) or not _is_int(min_rev) \
+                or not _is_int(max_rev):
+            raise BundleError('bad_request')
+        if not (1 <= min_rev <= MAX_REVISION and 1 <= max_rev <= MAX_REVISION) \
+                or min_rev > max_rev:
+            raise BundleError('bad_request')
+        with self._cond:
+            store = self.bundle
+            if store is None:
+                raise BundleError('pair_unavailable')
+            if expected != self.bundle_generation:
+                raise BundleError('stale_bundle')
+            if not isinstance(store, WorkBundleStore):
+                # Defensive: without a work volume there is nothing to trim.
+                raise BundleError('bad_request')
+            records = store.records
+            # Only revisions still present (i.e. still deliverable) inside the
+            # closed range count; already-trimmed revisions are simply absent.
+            doomed = sorted(
+                rev for rev in records if min_rev <= rev <= max_rev)
+            if not doomed:
+                return {'generation': self.bundle_generation, 'removed': 0}
+            if len(doomed) == len(records):
+                raise BundleError('would_empty_bundle')
+            reclaimed = 0
+            for rev in doomed:
+                record = records.pop(rev)
+                fd = record.pop('fd', None)
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                path = record.pop('path', None)
+                if path is not None:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                reclaimed += 2 * record['n']
+            self._work_used = max(0, self._work_used - reclaimed)
+            # The compare-and-set code is deliberately left untouched, so the
+            # released capacity is available immediately for a new release.
+            self._cond.notify_all()
+            return {'generation': self.bundle_generation,
+                    'removed': len(doomed)}
 
     # -- online source switching -------------------------------------------
 
@@ -1976,6 +2470,12 @@ class Handler(socketserver.BaseRequestHandler):
                 elif op == 'bundle_status':
                     result = self.server.broker.bundle_status(
                         obj.get('ticket'))
+                elif op == 'trim_bundle':
+                    result = self.server.broker.trim_bundle(
+                        obj.get('expected'),
+                        obj.get('min_rev'),
+                        obj.get('max_rev'),
+                    )
                 elif op == 'acquire_pair':
                     try:
                         if 'pending' in obj:
@@ -2109,8 +2609,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('socket')
     parser.add_argument('candidate')
+    parser.add_argument(
+        '--bundle-work', metavar='DIR', default=None,
+        help='broker-exclusive local working directory that bounds the '
+             'capacity of committed CAL1 bundles and verifying candidates')
+    parser.add_argument(
+        '--bundle-work-capacity', metavar='BYTES', type=int, default=None,
+        help=argparse.SUPPRESS)
     args = parser.parse_args()
-    broker = Broker(args.candidate)
+    if args.bundle_work is not None and not os.path.isabs(args.bundle_work):
+        parser.error('--bundle-work must be an absolute local directory')
+    broker = Broker(
+        args.candidate, bundle_work=args.bundle_work,
+        work_capacity=args.bundle_work_capacity)
 
     def shutdown(signum, frame):
         # Stop serving and fall through to broker.close() so every worker

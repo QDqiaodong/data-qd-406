@@ -34,6 +34,10 @@ All requests and replies are JSON packets on a `SOCK_SEQPACKET` Unix socket.
   dual-axis commissioning.  See [Calibration bundles](#calibration-bundles).
 - `acquire_pair` — select and deliver one revision's left/right pair from the
   installed bundle.  See [Calibration bundles](#calibration-bundles).
+- `trim_bundle` — `{"expected", "min_rev", "max_rev"}` online-removes
+  still-deliverable revisions of the current bundle generation.  Only
+  available when the broker runs with `--bundle-work`; see
+  [Bundle work volume and online trimming](#bundle-work-volume-and-online-trimming).
 - `source_status` — replies `{"epoch": e, "worker_pid": pid}`. The first
   source starts at epoch 1.
 - `switch_source` — `{"candidate": <absolute local path>, "sha256": ...}`.
@@ -147,6 +151,50 @@ Ordinary `acquire_pair` and `acquire` never wait: during a verification or a
 verifier replacement they keep returning the last committed content, with the
 original compare-and-set, `bundle_busy` and unticketed semantics unchanged.
 
+### Bundle work volume and online trimming
+
+The optional `--bundle-work DIR` startup argument names a broker-exclusive
+local working directory used only for that run.  With it enabled, the
+calibration data of every committed bundle and of a candidate being verified
+— including its temporary staging — lives as regular files under that
+directory and is bounded by the volume's real capacity.  Independent
+descriptors already delivered to devices do not count against the quota, and
+reading committed data never re-opens the original source.
+
+In this mode a regular file or a resendable FIFO is verified in an isolated
+child that writes one file per deliverable revision onto the work volume.
+When the volume cannot hold a candidate — whether an actual write returns
+`ENOSPC` mid-verification or the remaining capacity is insufficient at commit
+— `publish_bundle` answers `{"error": "storage_full"}` and the candidate's
+files and descriptors are released before the reply, so its whole working set
+is available again.  The old package, any already-trimmed range and the bundle
+compare-and-set code are untouched, so the same `expected` value retries
+unchanged.  CAL1 framing, size limits, verification, parity repair and the
+real-EOF commit condition are identical to the default mode.  A request
+carrying a `ticket` is refused with `bad_request`: the resumable one-shot
+ticket machinery belongs to the default mode only.
+
+`trim_bundle` takes `expected`, `min_rev`, `max_rev`.  `expected` is a
+non-negative integer and the closed range lies within 1–65535; any illegal
+argument, or the operation itself when no work directory is configured, is
+`bad_request`.  With no bundle installed the result is `pair_unavailable`, and
+a code that does not match the current generation is `stale_bundle`.  Only
+revisions of the current generation that are still deliverable and fall inside
+the range are removed; a call that would remove the last deliverable revision
+is refused wholesale with `would_empty_bundle`.  On success the reply is
+`{"generation": n, "removed": k}`, where `k` is the number removed this time
+(repeating an already-trimmed range yields zero) and the bundle code never
+changes.
+
+From the moment a successful trim replies, the reclaimed capacity is usable by
+a new release.  New `acquire_pair` calls choose from the remaining revisions
+with the device's original dual-axis windows and repair permissions; an
+acquisition overlapping a trim may observe either the pre- or post-trim set but
+always receives a complete result.  Descriptors handed out earlier keep
+returning their original bytes even after their revision was trimmed or the
+generation was replaced.  The next bundle's eligibility is decided solely by
+its own verification, so a revision number may reappear in a later generation.
+
 ### Isolation and the 64 MiB budget
 
 Each bundle is read and authenticated in a short-lived forked child, so a FIFO
@@ -154,9 +202,12 @@ paused before its final EOF blocks only that child; `acquire`, `acquire_pair`,
 `source_status` and the switch protocol keep answering promptly. Verified pair
 bytes are written straight into a sealed kernel memfd and pair descriptors are
 produced with kernel-side `copy_file_range`, so neither the bundle bytes nor a
-delivered pair ever enter the broker's user-space address space. Ticketed
-verifiers stage the raw source with `splice` into a broker-held memfd for the
-same reason; that memfd, not the broker heap, holds the resumable prefix.
+delivered pair ever enter the broker's user-space address space. In work-volume
+mode the same kernel-side transfer (with a `sendfile` fallback across the
+regular-file/memfd boundary) fills the delivered memfd, while the persistent
+copy stays on the work volume. Ticketed verifiers stage the raw source with
+`splice` into a broker-held memfd for the same reason; that memfd, not the
+broker heap, holds the resumable prefix.
 
 glibc otherwise reserves a large virtual malloc arena (and Python an 8 MiB
 stack) per thread, which would exhaust the 64 MiB virtual-address budget
