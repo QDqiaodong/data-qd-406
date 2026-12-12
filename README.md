@@ -38,6 +38,10 @@ All requests and replies are JSON packets on a `SOCK_SEQPACKET` Unix socket.
   still-deliverable revisions of the current bundle generation.  Only
   available when the broker runs with `--bundle-work`; see
   [Bundle work volume and online trimming](#bundle-work-volume-and-online-trimming).
+- `move_bundle_work` — `{"target": <absolute local directory>}` relocates the
+  whole bundle work volume to another local filesystem while the broker keeps
+  serving.  Only available with `--bundle-relocatable`; see
+  [Relocating the work volume](#relocating-the-work-volume).
 - `source_status` — replies `{"epoch": e, "worker_pid": pid}`. The first
   source starts at epoch 1.
 - `switch_source` — `{"candidate": <absolute local path>, "sha256": ...}`.
@@ -163,12 +167,15 @@ reading committed data never re-opens the original source.
 
 In this mode a regular file or a resendable FIFO is verified in an isolated
 child that writes one file per deliverable revision onto the work volume.
-When the volume cannot hold a candidate — whether an actual write returns
-`ENOSPC` mid-verification or the remaining capacity is insufficient at commit
-— `publish_bundle` answers `{"error": "storage_full"}` and the candidate's
-files and descriptors are released before the reply, so its whole working set
-is available again.  The old package, any already-trimmed range and the bundle
-compare-and-set code are untouched, so the same `expected` value retries
+With `--bundle-relocatable` that child is additionally resumable: it stages
+the raw source prefix in a broker-owned memfd so an online move can restart
+it on the new volume.  Either way, when the volume cannot hold a candidate —
+whether an actual write returns `ENOSPC` mid-verification or the remaining
+capacity is insufficient at commit — `publish_bundle` answers
+`{"error": "storage_full"}` and the candidate's files and descriptors are
+released before the reply, so its whole working set is available again.  The
+old package, any already-trimmed range and the bundle compare-and-set code
+are untouched, so the same `expected` value retries
 unchanged.  CAL1 framing, size limits, verification, parity repair and the
 real-EOF commit condition are identical to the default mode.  A request
 carrying a `ticket` is refused with `bad_request`: the resumable one-shot
@@ -194,6 +201,51 @@ always receives a complete result.  Descriptors handed out earlier keep
 returning their original bytes even after their revision was trimmed or the
 generation was replaced.  The next bundle's eligibility is decided solely by
 its own verification, so a revision number may reappear in a later generation.
+
+### Relocating the work volume
+
+The optional `--bundle-relocatable` startup argument, which requires
+`--bundle-work` and is refused on its own, lets an operator swap the working
+volume of a live broker without dropping a single connection.  A calibration
+station's maintenance window can then retire the volume currently in use
+(e.g. the CAL1 roll) while production keeps writing to the original FIFO.
+
+`move_bundle_work` takes one `target`: an already-existing, empty absolute
+directory on a *different* local filesystem that is reserved for this broker.
+The target may be reused for a retry after a failed attempt.  The request is
+refused with `bad_request` when the mode is not enabled, the path is not an
+absolute existing directory, or the target is on the current volume; a second
+concurrent move (or a trim during one) gets `work_busy`.
+
+The move copies the committed pair files and then swaps the volume in one
+step.  The bundle code, the already-trimmed range and the availability of the
+current generations are untouched, and the broker PID, its established
+connections and the `acquire_pair` selection rules all survive.  A candidate
+that a `publish_bundle` is still verifying is preserved too: its raw staged
+prefix lives in a broker-owned memfd, so the in-flight verifier is restarted
+on the target and the one-shot FIFO producer continues on its original write
+end without resending a byte.  The original publication connection still
+receives exactly one final result, even if the FIFO had stopped mid-frame
+when the move was requested.  If the verifier had not yet reached the
+catalogue, the move reserves the full CAL1 pair maximum for it and the
+restarted verifier performs the exact check.
+
+On success the reply is `{"moved": true}`.  By the time it is sent the old
+working directory has been emptied and every broker and worker reference to
+it released, including descriptors on files that were unlinked while still
+open; the old volume may then be taken offline and publication, acquisition
+and trimming continue on the target.  Descriptors already delivered to
+devices are independent sealed memfds and always keep returning their
+original bytes.
+
+If the target volume cannot hold the calibration data — the committed
+generation plus the in-flight candidate's upper bound — the reply is
+`{"error": "storage_full"}`, any partial copy is removed before the reply, and
+the old volume keeps serving; the same target can be retried once space is
+free.  A target with at least 256 MiB free can always accept a committed CAL1
+bundle at its maximum size plus a maximum-size candidate.  New
+`publish_bundle` and `trim_bundle` requests may answer `work_busy` during a
+move, or run normally under their original contracts.
 
 ### Isolation and the 64 MiB budget
 

@@ -124,6 +124,10 @@ class VerifierLost(Exception):
 # Returned by _collect_verifier when the publication was abandoned (broker
 # shutdown or slot loss) while the verifier was still waiting on the source.
 _ABANDONED = object()
+# Returned by an internal helper when the candidate must be verified again:
+# the online work-volume move killed its verifier (or changed the volume
+# underneath it) and the staged prefix lets a fresh attempt resume.
+_RETRY = object()
 
 
 def _read_exact(fd, count):
@@ -195,6 +199,79 @@ def _remove_tree(path):
         shutil.rmtree(path, ignore_errors=True)
     except OSError:
         pass
+
+
+def _empty_dir(path):
+    """Remove every entry of ``path`` but keep the directory itself.
+
+    Used when retiring a work volume: the directory stays addressable (so an
+    operator can still see that nothing is left) while every byte and every
+    entry the broker owned is gone.  Open descriptors on already-unlinked
+    files are the caller's responsibility.
+    """
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return
+    for name in names:
+        target = os.path.join(path, name)
+        try:
+            mode = os.lstat(target).st_mode
+        except OSError:
+            continue
+        if stat_module.S_ISDIR(mode):
+            _remove_tree(target)
+        else:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+
+
+def _copy_file(source, destination):
+    """Copy one regular file, mapping a full destination to StorageFull."""
+    src = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        dst = os.open(destination,
+                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                      0o600)
+    except BaseException:
+        os.close(src)
+        raise
+    try:
+        remaining = os.fstat(src).st_size
+        while remaining:
+            try:
+                moved = os.copy_file_range(src, dst, remaining)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                # A cross-filesystem copy (the normal case here) falls back to
+                # a bounded user-space copy; only the small broker buffer is
+                # ever resident.
+                chunk = os.read(src, 65536)
+                if not chunk:
+                    raise OSError('short copy')
+                _write_all(dst, chunk)
+                moved = len(chunk)
+            if moved <= 0:
+                raise OSError('short copy')
+            remaining -= moved
+    except BaseException as error:
+        os.close(src)
+        os.close(dst)
+        # A target file with only part of its bytes is not restful state: a
+        # failed attempt must return every allocated byte before its reply.
+        try:
+            os.unlink(destination)
+        except OSError:
+            pass
+        if isinstance(error, OSError) and error.errno in (
+                errno.ENOSPC, errno.EDQUOT):
+            raise StorageFull('storage_full')
+        raise
+    os.close(src)
+    os.close(dst)
 
 
 def _parse_directory(raw, outer_sha):
@@ -653,22 +730,288 @@ def _bundle_verify_child_main(path, stage_path, outer_sha, control_fd):
             pass
 
 
-class BundleVerifier:
-    """One attempt at verifying a ticketed bundle, in an isolated child.
+def _open_resumable_source(path, initial):
+    """Open a bundle source for a verifier that may be restarted.
 
-    The child stages the raw source into an inherited memfd and reports a
-    byte cursor after every complete revision.  The broker keeps that memfd
-    across attempts, so a replacement child re-verifies only from the stage
-    and consumes the source only past the last committed checkpoint.  The
-    staging memfd is shared, not private, precisely so a dead verifier leaves
-    the staged bytes behind for its replacement.
+    The raw prefix already consumed is held in a broker-owned staging memfd,
+    so a replacement child only reads bytes beyond it.  A FIFO is opened
+    non-blocking and then switched to blocking: when the one-shot writer is
+    still connected this waits for its bytes as usual, while a FIFO whose
+    writer has already closed reports EOF immediately instead of hanging on
+    the blocking open.  Only a first attempt (``initial``, empty stage) uses a
+    blocking open, which waits for the producer to connect.  Returns
+    ``(descriptor, is_fifo)``.
+    """
+    mode = os.stat(path).st_mode
+    if stat_module.S_ISFIFO(mode):
+        if initial:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+        return fd, True
+    return os.open(path, os.O_RDONLY | os.O_CLOEXEC), False
+
+
+def _stage_pull(stage, source, need, is_fifo):
+    """Grow the staging memfd to ``need`` bytes from the source.
+
+    The stage is the ordered byte prefix already consumed, so a restarted
+    verifier fills only what is missing.  A FIFO is drained with ``splice``
+    (kernel to kernel); a regular file is copied with ordinary reads.  Either
+    way, a short source before ``need`` is an outer boundary error.
+    """
+    have = os.fstat(stage).st_size
+    if have >= need:
+        # A restarted attempt may hold more prefix than this call requires;
+        # that is exactly the overlap the stage exists for.
+        return have
+    os.lseek(stage, have, os.SEEK_SET)
+    while have < need:
+        amount = min(need - have, 65536)
+        if is_fifo:
+            moved = os.splice(source, stage, amount)
+            if moved == 0:
+                raise BundleError('bad_bundle')
+        else:
+            chunk = os.read(source, amount)
+            if not chunk:
+                raise BundleError('bad_bundle')
+            view = memoryview(chunk)
+            while view:
+                written = os.write(stage, view[:65536])
+                view = view[written:]
+            moved = len(chunk)
+        have += moved
+    return have
+
+
+def _stage_probe(stage, source, at, is_fifo):
+    """Fill the stage to ``at`` and return the number of trailing bytes.
+
+    Zero means a real EOF at exactly the end of the bundle; anything else is
+    a trailing boundary error.  The probed byte is staged so a later restart
+    reaches the same conclusion without re-reading the source.
+    """
+    _stage_pull(stage, source, at, is_fifo)
+    os.lseek(stage, at, os.SEEK_SET)
+    if is_fifo:
+        return os.splice(source, stage, 1)
+    chunk = os.read(source, 1)
+    if chunk:
+        os.lseek(stage, at, os.SEEK_SET)
+        os.write(stage, chunk)
+    return len(chunk)
+
+
+def _bundle_work_child_main(path, stage_fd, outer_sha, control_fd, cand_dir,
+                            initial):
+    """Authenticate one relocatable-work candidate in an isolated child.
+
+    The child stages every source byte it consumes in the inherited memfd
+    before interpreting it, exactly like the resumable ticketed verifier.
+    That ordered prefix is what lets the broker kill this child during an
+    online work-volume move and start a replacement on the new volume: the
+    replacement re-authenticates the prefix from the stage and writes the
+    per-revision pair files afresh under its new candidate directory, while
+    the original FIFO writer keeps writing where it stopped.
+    """
+    control = socket.socket(fileno=control_fd)
+    source = -1
+    work_fds = {}
+
+    def send(obj, fds=()):
+        if fds:
+            socket.send_fds(control, [json.dumps(obj).encode()], list(fds))
+        else:
+            control.sendall(json.dumps(obj).encode())
+
+    try:
+        stage = stage_fd
+        source, is_fifo = _open_resumable_source(path, initial)
+        staged = os.fstat(stage).st_size
+        if not is_fifo:
+            os.lseek(source, staged, os.SEEK_SET)
+        if staged < BUNDLE_HEADER_LEN:
+            _stage_pull(stage, source, BUNDLE_HEADER_LEN, is_fifo)
+            staged = BUNDLE_HEADER_LEN
+        header = _stage_at(stage, BUNDLE_HEADER_LEN, 0)
+        if header[:4] != BUNDLE_MAGIC:
+            raise BundleError('bad_bundle')
+        directory_len = struct.unpack('<I', header[4:])[0]
+        if not (1 <= directory_len <= MAX_DIRECTORY_LEN):
+            raise BundleError('bad_bundle')
+        head_end = BUNDLE_HEADER_LEN + directory_len
+        if staged < head_end:
+            _stage_pull(stage, source, head_end, is_fifo)
+            staged = head_end
+        entries = _parse_directory(
+            _stage_at(stage, directory_len, BUNDLE_HEADER_LEN), outer_sha)
+        # Tell the broker the exact upper bound of pair bytes this candidate
+        # can need, so an online move can check the target before it starts
+        # and a restarted attempt can check the volume before writing.
+        send({'begin': {'upper': sum(2 * entry[1] for entry in entries)}})
+
+        # Walk the frame blocks, staging each completely before verifying it.
+        # A restarted child finds a partial block in the stage and fills the
+        # rest from the source.
+        cursor = head_end
+        for _rev, _axis_len, lengths, _digests in entries:
+            cursor += lengths[0] + lengths[1] + lengths[2]
+            if cursor > staged:
+                _stage_pull(stage, source, cursor, is_fifo)
+                staged = cursor
+        total_end = cursor
+        if staged > total_end:
+            # A prefix byte past the last frame is a trailing boundary error;
+            # the stage makes that conclusion stable across restarts.
+            raise BundleError('bad_bundle')
+
+        offset = 0
+        usable = []
+        all_entries = []
+        try:
+            frame_off = head_end
+            for rev, axis_len, lengths, digests in entries:
+                frame_l = _stage_at(stage, lengths[0], frame_off)
+                frame_off += lengths[0]
+                frame_r = _stage_at(stage, lengths[1], frame_off)
+                frame_off += lengths[1]
+                frame_p = _stage_at(stage, lengths[2], frame_off)
+                frame_off += lengths[2]
+                left = _verify_frame(frame_l, axis_len, digests[0])
+                right = _verify_frame(frame_r, axis_len, digests[1])
+                parity = _verify_frame(frame_p, axis_len, digests[2])
+
+                left_mode = 'direct' if left is not None else None
+                right_mode = 'direct' if right is not None else None
+                pair = None
+                if left is not None and right is not None:
+                    pair = (left, right)
+                elif left is not None and parity is not None:
+                    repaired = _xor_bytes(left, parity)
+                    if hashlib.sha256(repaired).hexdigest() == digests[1]:
+                        right = repaired
+                        right_mode = 'repaired'
+                        pair = (left, repaired)
+                elif right is not None and parity is not None:
+                    repaired = _xor_bytes(right, parity)
+                    if hashlib.sha256(repaired).hexdigest() == digests[0]:
+                        left = repaired
+                        left_mode = 'repaired'
+                        pair = (repaired, right)
+                digest_pair = None
+                if pair is not None:
+                    hasher = hashlib.sha256()
+                    file_path = os.path.join(cand_dir, f'pair-{rev}.bin')
+                    try:
+                        work_fd = os.open(
+                            file_path,
+                            os.O_RDWR | os.O_CREAT | os.O_EXCL
+                            | os.O_CLOEXEC, 0o600)
+                    except OSError as error:
+                        if error.errno == errno.ENOSPC:
+                            raise StorageFull('storage_full')
+                        raise BundleError('bad_bundle')
+                    try:
+                        for axis in pair:
+                            _write_all(work_fd, axis)
+                            hasher.update(axis)
+                    except BaseException:
+                        os.close(work_fd)
+                        raise
+                    work_fds[rev] = work_fd
+                    digest_pair = hasher.hexdigest()
+                    usable.append(rev)
+                all_entries.append({
+                    'rev': rev,
+                    'n': axis_len,
+                    'offset': offset,
+                    'usable': pair is not None,
+                    'sha256': digest_pair,
+                    'left_mode': left_mode,
+                    'right_mode': right_mode,
+                })
+                if pair is not None:
+                    offset += 2 * axis_len
+
+            # Outer boundary: only a real EOF may follow the last frame.
+            if _stage_probe(stage, source, total_end, is_fifo):
+                raise BundleError('bad_bundle')
+            if not usable:
+                raise BundleError('no_usable_revision')
+
+            for start in range(0, len(all_entries), ENTRY_CHUNK):
+                chunk = all_entries[start:start + ENTRY_CHUNK]
+                chunk_fds = [work_fds[record['rev']]
+                             for record in chunk if record['usable']]
+                send({'entries': chunk}, chunk_fds)
+            send({'done': True, 'size': offset, 'ready': len(usable)})
+        finally:
+            for fd in work_fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    except StorageFull as error:
+        try:
+            send({'error': str(error)})
+        except OSError:
+            pass
+        _remove_tree(cand_dir)
+    except BundleError as error:
+        try:
+            send({'error': str(error)})
+        except OSError:
+            pass
+        _remove_tree(cand_dir)
+    except Exception:
+        try:
+            send({'error': 'bad_bundle'})
+        except OSError:
+            pass
+        _remove_tree(cand_dir)
+    finally:
+        try:
+            os.close(source)
+        except OSError:
+            pass
+        try:
+            control.close()
+        except OSError:
+            pass
+
+
+class BundleVerifier:
+    """One attempt at verifying a bundle, in an isolated child.
+
+    The child stages every raw source byte it consumes into an inherited
+    memfd before interpreting it.  The broker keeps that memfd across
+    attempts, so a replacement child re-verifies only from the stage and
+    consumes the source only past the last committed checkpoint.  The staging
+    memfd is shared, not private, precisely so a dead verifier leaves the
+    staged bytes behind for its replacement.  Two callers rely on this: the
+    ticketed one-shot publisher in the default mode and the relocatable work
+    volume, where an online move restarts the verifier on the target volume.
+
+    ``target`` selects the child body:
+
+    * ``'ticketed'`` — the default-mode one-shot FIFO verifier committed as a
+      single sealed memfd; ``keeper_fd`` pins a FIFO read end.
+    * ``'work'`` — a relocatable-work verifier writing one file per
+      deliverable revision into ``cand_dir`` on the current work volume.
     """
 
-    def __init__(self, path, outer_sha, stage_fd, keeper_fd):
+    def __init__(self, path, outer_sha, stage_fd, keeper_fd=None,
+                 target='ticketed', cand_dir=None, initial=False):
         self.path = path
         self.outer_sha = outer_sha
         self.stage_fd = stage_fd
         self.keeper_fd = keeper_fd
+        self.target = target
+        self.cand_dir = cand_dir
+        self.initial = initial
         self.pid = None
         self._pidfd = None
         self._control = None
@@ -682,7 +1025,7 @@ class BundleVerifier:
         child_ctrl.set_inheritable(False)
         child_ctrl_fd = child_ctrl.detach()
         stage_fd = os.dup(self.stage_fd)
-        keeper_fd = os.dup(self.keeper_fd)
+        keeper_fd = os.dup(self.keeper_fd) if self.keeper_fd is not None else -1
         pid = os.fork()
         if pid == 0:
             try:
@@ -693,12 +1036,19 @@ class BundleVerifier:
                 # already-detached integers so /proc enumeration cannot
                 # close the child's own working descriptors as a side
                 # effect of the socket objects' bookkeeping.
-                _close_inherited_fds(
-                    keep=(child_ctrl_fd, stage_fd, keeper_fd))
-                _bundle_verify_child_main(
-                    self.path, f'/proc/self/fd/{stage_fd}',
-                    self.outer_sha, child_ctrl_fd
-                )
+                keep = (child_ctrl_fd, stage_fd)
+                if keeper_fd >= 0:
+                    keep += (keeper_fd,)
+                _close_inherited_fds(keep=keep)
+                if self.target == 'work':
+                    _bundle_work_child_main(
+                        self.path, stage_fd, self.outer_sha, child_ctrl_fd,
+                        self.cand_dir, self.initial)
+                else:
+                    _bundle_verify_child_main(
+                        self.path, f'/proc/self/fd/{stage_fd}',
+                        self.outer_sha, child_ctrl_fd
+                    )
             except BaseException:
                 os._exit(1)
             os._exit(0)
@@ -707,7 +1057,8 @@ class BundleVerifier:
         # both EOF and the pidfd's meaning.
         os.close(child_ctrl_fd)
         os.close(stage_fd)
-        os.close(keeper_fd)
+        if keeper_fd >= 0:
+            os.close(keeper_fd)
         self.pid = pid
         self._control = parent_ctrl
         try:
@@ -756,7 +1107,7 @@ class BundleVerifier:
         # collected by the caller via take_fds().
         try:
             data, received, _, _ = socket.recv_fds(
-                self._control, 65536, 8, socket.MSG_DONTWAIT
+                self._control, 65536, ENTRY_CHUNK, socket.MSG_DONTWAIT
             )
         except (BlockingIOError, InterruptedError):
             if strict:
@@ -1146,7 +1497,8 @@ class WorkBundleStore:
 
 
 class Broker:
-    def __init__(self, candidate, bundle_work=None, work_capacity=None):
+    def __init__(self, candidate, bundle_work=None, work_capacity=None,
+                 relocatable=False):
         self.candidate = Path(candidate)
         self._cond = Condition()
         self.generation = 0
@@ -1162,12 +1514,30 @@ class Broker:
         self.bundle_generation = 0
         self.bundle = None  # MemfdBundleStore or WorkBundleStore
         self._bundle_busy = False
+        # The relocatable work mode restarts a candidate verifier.  It is a
+        # strict extension of --bundle-work and meaningless without it.
+        if relocatable and bundle_work is None:
+            raise ValueError('relocatable work requires a bundle work volume')
+        self.relocatable = relocatable
         # Optional broker-exclusive work volume for bundle data.  When set,
         # committed pairs and in-flight candidate staging live as regular
         # files under this directory and are bounded by its real capacity.
         self.bundle_work = bundle_work
         self._work_capacity = work_capacity
+        self._capacity_overrides = {}
         self._work_used = 0
+        # The relocatable mode may restart a verifier; the stage that lets it
+        # resume is held here while a candidate is in flight.
+        self._work_stage = None
+        self._active_candidate = None
+        self._moving = False
+        # Rotating the work volume bumps _move_serial; a candidate attempt
+        # that started under an older serial is retired and restarted.
+        self._move_serial = 0
+        # Acquires that duplicated a work-volume descriptor and are still
+        # extracting their pair; a move waits for them before unlinking the
+        # old volume so no reference to the old data outlives its reply.
+        self._volume_readers = 0
         if bundle_work is not None:
             self._init_work_dir(bundle_work)
         # The one accepted ticketed publication, if any.  ``pid`` is the
@@ -1190,8 +1560,7 @@ class Broker:
         if not os.path.isdir(bundle_work):
             raise ValueError('bundle work path is not a directory')
         if self._work_capacity is None:
-            stats = os.statvfs(bundle_work)
-            self._work_capacity = stats.f_frsize * stats.f_blocks
+            self._work_capacity = self._capacity(bundle_work)
         # The volume is broker-exclusive and only meaningful for this run, so
         # clear broker-owned leftovers (candidate staging dirs and pair files)
         # from an interrupted earlier run without touching anything else.
@@ -1205,6 +1574,28 @@ class Broker:
                         os.unlink(target)
                     except OSError:
                         pass
+
+    @staticmethod
+    def _volume_capacity(path):
+        """The real capacity of the filesystem holding ``path``."""
+        stats = os.statvfs(path)
+        return stats.f_frsize * stats.f_blocks
+
+    def _capacity(self, path):
+        """Capacity used for accounting, honouring a test override.
+
+        Production derives the number from ``statvfs``; tests may pin the
+        budget of a particular filesystem by ``st_dev`` in
+        ``_capacity_overrides`` so the capacity behaviour is exercised without
+        needing a small real mount.
+        """
+        try:
+            device = os.stat(path).st_dev
+        except OSError:
+            return self._volume_capacity(path)
+        if device in self._capacity_overrides:
+            return self._capacity_overrides[device]
+        return self._volume_capacity(path)
 
     def close(self):
         with self._cond:
@@ -1245,6 +1636,12 @@ class Broker:
             bundle.close()
         if pending is not None:
             _drop_stage(pending)
+        if self._work_stage is not None:
+            try:
+                os.close(self._work_stage)
+            except OSError:
+                pass
+            self._work_stage = None
 
     # -- publishing --------------------------------------------------------
 
@@ -1357,6 +1754,10 @@ class Broker:
                 return {'error': 'stale_bundle'}
             if self._bundle_busy:
                 return {'error': 'bundle_busy'}
+            # A move owns the work volume while it copies and swaps it; a new
+            # publication may say so explicitly instead of racing the copy.
+            if self.relocatable and self._moving:
+                return {'error': 'work_busy'}
             self._bundle_busy = True
             published = None
             if ticket is not None:
@@ -1410,6 +1811,281 @@ class Broker:
         return self._run_unticketed(path, expected, outer_sha)
 
     def _run_unticketed_work(self, path, expected, outer_sha):
+        """Verify a candidate whose pair files live on the work volume.
+
+        The default work mode forks one reader child.  The relocatable mode
+        instead runs a *resumable* verifier: it stages raw source bytes in a
+        broker-owned memfd so an online move can kill it and restart it on the
+        new volume without the one-shot FIFO producer resending anything.  In
+        that mode the publication is also registered as the active candidate,
+        which is what an incoming ``move_bundle_work`` relocates.
+        """
+        if not self.relocatable:
+            try:
+                return self._run_plain_work(path, expected, outer_sha)
+            finally:
+                with self._cond:
+                    self._bundle_busy = False
+                    self._cond.notify_all()
+        stage = os.memfd_create(
+            'calibration-stage', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        # A one-shot FIFO producer keeps writing to its original descriptor.
+        # Killing and replacing a verifier briefly leaves the pipe without a
+        # reader; this keeper end is what stops the kernel raising EPIPE and
+        # discarding the bytes the producer writes in that window.
+        keeper = None
+        try:
+            if stat_module.S_ISFIFO(os.stat(path).st_mode):
+                keeper = os.open(
+                    path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            keeper = None
+        with self._cond:
+            self._work_stage = stage
+            candidate = {
+                'path': path, 'expected': expected, 'outer_sha': outer_sha,
+                'stage': stage, 'cand_dir': None, 'keeper': keeper,
+                'verifier': None, 'done': False, 'restart': False,
+                'upper': 0, 'phase': 'idle',
+            }
+            self._active_candidate = candidate
+        result = None
+        try:
+            while True:
+                with self._cond:
+                    # Never begin an attempt while a move owns the volume.
+                    while self._moving:
+                        self._cond.wait(0.1)
+                    mark = self._move_serial
+                    candidate['phase'] = 'starting'
+                outcome = self._verify_work_attempt(candidate, mark)
+                if outcome is _RETRY:
+                    with self._cond:
+                        candidate['phase'] = 'idle'
+                        candidate['cand_dir'] = None
+                        candidate['restart'] = False
+                        self._cond.notify_all()
+                    continue
+                if isinstance(outcome, tuple):
+                    result = outcome[1]
+                else:
+                    result = outcome
+                break
+        finally:
+            with self._cond:
+                candidate['done'] = True
+                if self._active_candidate is candidate:
+                    self._active_candidate = None
+                if self._work_stage is stage:
+                    self._work_stage = None
+                self._bundle_busy = False
+                self._cond.notify_all()
+            for fd in (stage, keeper):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        return result
+
+    def _verify_work_attempt(self, candidate, mark):
+        """One attempt at a relocatable work verification.
+
+        Returns ``(generation, reply)`` when the candidate is committed, a
+        plain reply dict on an error, or ``_RETRY`` when a concurrent move
+        invalidated this attempt (its verifier was killed or the volume under
+        it changed).  The staging memfd and the raw byte prefix it holds are
+        shared with the attempt, so a restart resumes where the previous one
+        stopped.  Each attempt rewrites every pair file from scratch into a
+        fresh candidate directory, so no partial pair bytes survive a restart.
+        """
+        with self._cond:
+            work_dir = self.bundle_work
+            candidate['phase'] = 'starting'
+            # A restarted attempt finds its prefix in the stage and must not
+            # block in open waiting for the FIFO producer to reconnect.
+            initial = os.fstat(candidate['stage']).st_size == 0
+        try:
+            cand_dir = tempfile.mkdtemp(prefix='cand-', dir=work_dir)
+        except OSError:
+            return {'error': 'storage_full'}
+        with self._cond:
+            candidate['cand_dir'] = cand_dir
+        try:
+            verifier = BundleVerifier(
+                candidate['path'], candidate['outer_sha'],
+                candidate['stage'], target='work', cand_dir=cand_dir,
+                keeper_fd=candidate['keeper'], initial=initial).start()
+        except OSError:
+            _remove_tree(cand_dir)
+            return {'error': 'bad_bundle'}
+        with self._cond:
+            if candidate['done']:
+                verifier.close()
+                _remove_tree(cand_dir)
+                return {'error': 'bundle_failed'}
+            candidate['verifier'] = verifier
+            candidate['phase'] = 'running'
+            candidate['restart'] = False
+        entries = None
+        error = None
+        done = None
+        work_fds = []
+        capacity_checked = False
+        restarting = False
+        try:
+            while True:
+                try:
+                    data = verifier.wait(timeout=0.05)
+                except VerifierLost:
+                    # The child exited without a conclusion.  During a move
+                    # that is exactly how an attempt is restarted; otherwise
+                    # the candidate is lost like any other abandoned verifier.
+                    with self._cond:
+                        restarting = candidate.get('restart') \
+                            or mark != self._move_serial
+                        candidate['restart'] = False
+                    for fd in work_fds:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    for extra in verifier.take_fds():
+                        os.close(extra)
+                    _remove_tree(cand_dir)
+                    return _RETRY if restarting else {'error': 'bad_bundle'}
+                if data is None:
+                    # Waiting on a paused source is normal, but a move rotates
+                    # the volume underneath an attempt that must restart on
+                    # the target.
+                    with self._cond:
+                        restarting = candidate.get('restart') \
+                            or mark != self._move_serial
+                    if restarting:
+                        verifier.close()
+                        with self._cond:
+                            candidate['restart'] = False
+                        for fd in work_fds:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                        for extra in verifier.take_fds():
+                            os.close(extra)
+                        _remove_tree(cand_dir)
+                        return _RETRY
+                    continue
+                try:
+                    message = json.loads(data)
+                    if not isinstance(message, dict):
+                        raise ValueError
+                except (ValueError, json.JSONDecodeError):
+                    for extra in verifier.take_fds():
+                        os.close(extra)
+                    error = 'bad_bundle'
+                    break
+                if 'begin' in message:
+                    # The verifier knows the candidate's exact pair upper
+                    # bound, so a candidate that cannot fit the current volume
+                    # is refused before a single pair file is written.  A
+                    # move that completes concurrently invalidates this
+                    # attempt; the retry re-checks the target from scratch.
+                    upper = message['begin'].get('upper') \
+                        if isinstance(message['begin'], dict) else None
+                    if _is_int(upper):
+                        with self._cond:
+                            candidate['upper'] = upper
+                            stale = mark != self._move_serial
+                            room = self._work_capacity - self._work_used
+                        if stale:
+                            verifier.close()
+                            for fd in work_fds:
+                                try:
+                                    os.close(fd)
+                                except OSError:
+                                    pass
+                            for extra in verifier.take_fds():
+                                os.close(extra)
+                            _remove_tree(cand_dir)
+                            return _RETRY
+                        if upper > room:
+                            verifier.close()
+                            for fd in work_fds:
+                                try:
+                                    os.close(fd)
+                                except OSError:
+                                    pass
+                            capacity_checked = True
+                            break
+                    continue
+                if 'error' in message:
+                    # A reported rejection is a conclusion.  A child killed by
+                    # a move cannot report, so this path means the bundle
+                    # itself is unusable and is never retried.
+                    code = message['error']
+                    error = code if isinstance(code, str) else 'bad_bundle'
+                    for extra in verifier.take_fds():
+                        os.close(extra)
+                    break
+                if 'entries' in message:
+                    if not isinstance(message['entries'], list):
+                        error = 'bad_bundle'
+                        break
+                    entries = entries or []
+                    entries.extend(message['entries'])
+                    work_fds.extend(verifier.take_fds())
+                    continue
+                if message.get('done'):
+                    done = message
+                    if not _is_int(done.get('size')) or \
+                            not _is_int(done.get('ready')):
+                        error = 'bad_bundle'
+                    work_fds.extend(verifier.take_fds())
+                    break
+                error = 'bad_bundle'
+                break
+        finally:
+            verifier.reap()
+            with self._cond:
+                if candidate['verifier'] is verifier:
+                    candidate['verifier'] = None
+
+        if capacity_checked:
+            _remove_tree(cand_dir)
+            return {'error': 'storage_full'}
+        if error is not None:
+            for fd in work_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            _remove_tree(cand_dir)
+            return {'error': error}
+
+        by_rev = {}
+        ready = 0
+        for record in entries or ():
+            if record['usable']:
+                by_rev[record['rev']] = record
+                ready += 1
+        if not done or not ready or len(work_fds) != ready:
+            for fd in work_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            _remove_tree(cand_dir)
+            return {'error': 'bad_bundle'}
+
+        generation, result = self._commit_work_bundle(
+            expected=candidate['expected'], cand_dir=cand_dir,
+            entries=entries, work_fds=work_fds, size=done['size'],
+            ready=ready, candidate=candidate, mark=mark)
+        if generation is None and result is _RETRY:
+            return _RETRY
+        return (generation, result) if generation is not None else result
+
+    def _run_plain_work(self, path, expected, outer_sha):
         """Verify a candidate whose pair files live on the work volume."""
         cand_dir = tempfile.mkdtemp(
             prefix='cand-', dir=self.bundle_work)
@@ -1546,16 +2222,13 @@ class Broker:
                 return result
             return result
         finally:
-            with self._cond:
-                self._bundle_busy = False
-                self._cond.notify_all()
             try:
                 parent_ctrl.close()
             except OSError:
                 pass
 
     def _commit_work_bundle(self, expected, cand_dir, entries, work_fds,
-                            size, ready):
+                            size, ready, candidate=None, mark=None):
         """Capacity-check and atomically install one work-volume bundle.
 
         Returns ``(generation, reply)``.  On a compare-and-set mismatch or a
@@ -1563,26 +2236,31 @@ class Broker:
         here, so the failed publication returns its space before the reply.
         """
         with self._cond:
-            if expected != self.bundle_generation:
-                stale = True
-            else:
-                stale = False
-                if self._work_used + size > self._work_capacity:
-                    full = True
-                else:
-                    full = False
-            if stale or full:
+            gen_stale = expected != self.bundle_generation
+            moved = mark is not None and mark != self._move_serial
+            full = not gen_stale and not moved and \
+                self._work_used + size > self._work_capacity
+            if gen_stale or moved or full:
                 for fd in work_fds:
                     try:
                         os.close(fd)
                     except OSError:
                         pass
                 _remove_tree(cand_dir)
-                if stale:
+                if gen_stale:
                     return None, {'error': 'stale_bundle'}
+                if moved:
+                    # A move rotated the volume while this attempt ran; the
+                    # same accepted publication retries on the target.
+                    return None, _RETRY
                 return None, {'error': 'storage_full'}
 
             # Promote each revision's candidate file into the work directory.
+            # The expected generation must still be the volume owner's
+            # current code: a move that completed while this attempt ran
+            # invalidates it, so every file lands on the same volume the
+            # accounting refers to.
+            target_dir = self.bundle_work
             records = {}
             fd_by_rev = {}
             installed_paths = []
@@ -1593,7 +2271,7 @@ class Broker:
                         continue
                     rev = record['rev']
                     final_path = os.path.join(
-                        self.bundle_work, f'gen{expected + 1}-rev{rev}.bin')
+                        target_dir, f'gen{expected + 1}-rev{rev}.bin')
                     src_path = os.path.join(cand_dir, f'pair-{rev}.bin')
                     os.rename(src_path, final_path)
                     installed_paths.append(final_path)
@@ -1628,7 +2306,7 @@ class Broker:
 
             previous = self.bundle
             new_generation = self.bundle_generation + 1
-            self.bundle = WorkBundleStore(self.bundle_work, records)
+            self.bundle = WorkBundleStore(target_dir, records)
             self.bundle_generation = new_generation
             # Replacing the generation unlinks the previous bundle's files in
             # previous.close() below, so its bytes must leave the accounting
@@ -1637,12 +2315,183 @@ class Broker:
                 self._work_used -= sum(
                     2 * record['n'] for record in previous.records.values())
             self._work_used += size
+            if candidate is not None:
+                candidate['committed'] = True
         # The candidate directory is now empty; removing it frees no pair
         # bytes but keeps the work volume tidy.
         _remove_tree(cand_dir)
         if previous is not None:
             previous.close()
         return new_generation, {'generation': new_generation, 'ready': ready}
+
+    # -- relocatable work volume ------------------------------------------
+
+    def move_bundle_work(self, target):
+        """Relocate the whole work volume to another local filesystem.
+
+        The device keeps its established connection: the broker PID, the
+        bundle generation, the trimmed range and the pair selection are all
+        unchanged.  Committed files and the in-flight candidate's staged
+        prefix are copied to ``target`` (which must already exist, be empty
+        and live on a different filesystem), and only once everything is in
+        place is the old volume emptied and released.  If the target cannot
+        hold the calibration data, ``storage_full`` is returned and the old
+        volume keeps serving.
+        """
+        if not self.relocatable:
+            raise BundleError('bad_request')
+        if not isinstance(target, str) or not os.path.isabs(target):
+            raise BundleError('bad_request')
+        try:
+            mode = os.stat(target).st_mode
+            same_device = os.stat(target).st_dev == os.stat(
+                self.bundle_work).st_dev
+            entries = os.listdir(target)
+        except OSError:
+            raise BundleError('bad_request')
+        if not stat_module.S_ISDIR(mode) or same_device or entries:
+            raise BundleError('bad_request')
+
+        with self._cond:
+            if self._moving:
+                return {'error': 'work_busy'}
+            self._moving = True
+            self._move_serial += 1
+            self._cond.notify_all()
+        committed = False
+        try:
+            result = self._perform_move(target)
+            committed = result.get('moved') is True
+            return result
+        finally:
+            with self._cond:
+                self._moving = False
+                if committed:
+                    self._move_serial += 1
+                self._cond.notify_all()
+
+    def _perform_move(self, target):
+        """Build the new volume contents, then swap the old volume out.
+
+        Runs with ``_moving`` set, so no new candidate can register and every
+        running verifier is retired through the move serial.  Nothing on the
+        old volume is touched until the target holds a complete copy; on any
+        failure the partial copy is removed and the old volume keeps serving.
+        """
+        with self._cond:
+            current = self.bundle_work
+            store = self.bundle
+            candidate = self._active_candidate
+            used = self._work_used
+            capacity = self._capacity(target)
+            old_cand_dir = None
+            cand_upper = 0
+            sized = True
+            if candidate is not None and not candidate['done']:
+                # Ask the running attempt to retire.  The attempt thread owns
+                # its own verifier, so it notices within one poll interval and
+                # stops touching either volume; the move then restarts it on
+                # the target.  Never close the descriptor from here.
+                candidate['restart'] = True
+                old_cand_dir = candidate['cand_dir']
+                candidate['cand_dir'] = None
+                cand_upper = candidate['upper']
+                sized = cand_upper > 0
+                self._cond.notify_all()
+                # Wait for the attempt to park before any volume changes.
+                while not candidate['done'] and candidate['phase'] != 'idle':
+                    self._cond.wait(0.05)
+                candidate['restart'] = False
+            else:
+                candidate = None
+            # Every acquisition that still reads the old volume must finish
+            # extracting its pair before the old files disappear.
+            while self._volume_readers:
+                self._cond.wait(0.05)
+        if old_cand_dir is not None:
+            _remove_tree(old_cand_dir)
+        if not sized:
+            # The attempt never reached the catalog, so its exact size is not
+            # on record (the FIFO is paused inside the header or directory).
+            # Reserve the whole CAL1 pair maximum; the restarted verifier
+            # performs its own exact check against the target afterwards.
+            cand_upper = MAX_BUNDLE_ENTRIES * 2 * MAX_AXIS_BYTES
+        need = used + cand_upper
+        if need > capacity:
+            return {'error': 'storage_full'}
+
+        copied = {}
+        try:
+            # Copy every committed revision file first; the installed store
+            # keeps serving from the old volume until the swap.
+            if store is not None:
+                for rev, record in store.records.items():
+                    dst = os.path.join(target, os.path.basename(record['path']))
+                    _copy_file(record['path'], dst)
+                    copied[rev] = dst
+        except BaseException as error:
+            for path in copied.values():
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            if isinstance(error, StorageFull) or (
+                    isinstance(error, OSError)
+                    and error.errno in (errno.ENOSPC, errno.EDQUOT)):
+                return {'error': 'storage_full'}
+            return {'error': 'bad_request'}
+
+        # Open every new-volume descriptor before touching the live records:
+        # if the target cannot provide them, the old generation keeps serving
+        # unchanged and the copies are released.
+        new_fds = {}
+        try:
+            if store is not None:
+                for rev in store.records:
+                    new_fds[rev] = os.open(
+                        copied[rev], os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+            for fd in new_fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            for path in copied.values():
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            return {'error': 'storage_full'}
+
+        with self._cond:
+            # Swap the volume: the installed records now name target paths.
+            if store is not None:
+                for rev, record in store.records.items():
+                    record['path'] = copied[rev]
+                    fd = record.get('fd')
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    record['fd'] = new_fds.pop(rev)
+                store.work_dir = target
+            self.bundle_work = target
+            self._work_capacity = capacity
+            # The restarted candidate attempt reloads the new volume on its
+            # own; no state needs hand-off here.
+            self._cond.notify_all()
+            # An acquisition that duplicated an old-volume descriptor before
+            # the swap is still extracting its pair.  Wait for it, so the
+            # reply carrying this success leaves only after every old-volume
+            # reference (including unlinked-but-open data) has been released.
+            while self._volume_readers:
+                self._cond.wait(0.05)
+        # Unlink the old files.  Their descriptors were closed above and the
+        # installed records now reference the copies, so no broker or worker
+        # process retains a reference to any old-volume entry.
+        _empty_dir(current)
+        return {'moved': True}
 
     def _run_unticketed(self, path, expected, outer_sha):
         parent_ctrl, child_ctrl = socket.socketpair(
@@ -2037,15 +2886,24 @@ class Broker:
             if isinstance(store, WorkBundleStore):
                 # Each work-volume revision is a separate file; duplicate its
                 # descriptor while the lock guarantees the store is current.
+                # A concurrent move waits for this reader before unlinking the
+                # old volume, so the copy always reads the original bytes.
                 pair_fd = os.dup(record['fd'])
+                self._volume_readers += 1
+                on_volume = True
             else:
                 # The memfd holds every pair; open an independent read end.
                 pair_fd = os.open(
                     f'/proc/self/fd/{store.fd}', os.O_RDONLY | os.O_CLOEXEC)
+                on_volume = False
         try:
             self._deliver_pair(pair_fd, generation, record, deliver)
         finally:
             os.close(pair_fd)
+            if on_volume:
+                with self._cond:
+                    self._volume_readers -= 1
+                    self._cond.notify_all()
 
     def acquire_pair_wait_via(self, left_window, right_window, ticket,
                               deliver, connection):
@@ -2131,6 +2989,10 @@ class Broker:
                 or min_rev > max_rev:
             raise BundleError('bad_request')
         with self._cond:
+            if self._moving:
+                # A move owns the volume layout while it copies and swaps;
+                # the same trim can be repeated once the move replies.
+                return {'error': 'work_busy'}
             store = self.bundle
             if store is None:
                 raise BundleError('pair_unavailable')
@@ -2476,6 +3338,9 @@ class Handler(socketserver.BaseRequestHandler):
                         obj.get('min_rev'),
                         obj.get('max_rev'),
                     )
+                elif op == 'move_bundle_work':
+                    result = self.server.broker.move_bundle_work(
+                        obj.get('target'))
                 elif op == 'acquire_pair':
                     try:
                         if 'pending' in obj:
@@ -2614,14 +3479,21 @@ def main():
         help='broker-exclusive local working directory that bounds the '
              'capacity of committed CAL1 bundles and verifying candidates')
     parser.add_argument(
+        '--bundle-relocatable', action='store_true', default=False,
+        help='allow move_bundle_work to relocate --bundle-work to another '
+             'local filesystem while the broker keeps serving')
+    parser.add_argument(
         '--bundle-work-capacity', metavar='BYTES', type=int, default=None,
         help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.bundle_work is not None and not os.path.isabs(args.bundle_work):
         parser.error('--bundle-work must be an absolute local directory')
+    if args.bundle_relocatable and args.bundle_work is None:
+        parser.error('--bundle-relocatable requires --bundle-work')
     broker = Broker(
         args.candidate, bundle_work=args.bundle_work,
-        work_capacity=args.bundle_work_capacity)
+        work_capacity=args.bundle_work_capacity,
+        relocatable=args.bundle_relocatable)
 
     def shutdown(signum, frame):
         # Stop serving and fall through to broker.close() so every worker
